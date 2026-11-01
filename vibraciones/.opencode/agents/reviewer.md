@@ -1,5 +1,5 @@
 ---
-description: Revisa cambios sin modificarlos y los contrasta con las reglas del proyecto. Úsalo antes de commitear o al revisar una rama. Ejemplos: "revisa el diff de esta rama", "¿este cambio rompe la sincronización del protocolo serie?", "comprueba si estoy afirmando detección de daño en algún sitio".
+description: "Revisa cambios sin modificarlos y los contrasta con las reglas del proyecto. Úsalo antes de commitear o al revisar una rama. Ejemplos: 'revisa el diff de esta rama', '¿este cambio rompe la sincronización del protocolo serie?', 'comprueba si estoy afirmando detección de daño en algún sitio'."
 mode: all
 permissions:
   - action: edit

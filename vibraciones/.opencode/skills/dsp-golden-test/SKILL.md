@@ -1,6 +1,6 @@
 ---
 name: dsp-golden-test
-description: Crear o ejecutar una prueba dorada del pipeline DSP (frecuencia de pico y magnitud esperadas). Úsala cuando haya que verificar que un cambio en el filtrado, la FFT, Welch o la detección de picos no altera los resultados. Hoy no existe arnés: esta skill describe cómo construirlo.
+description: "Crear o ejecutar una prueba dorada del pipeline DSP (frecuencia de pico y magnitud esperadas). Úsala cuando haya que verificar que un cambio en el filtrado, la FFT, Welch o la detección de picos no altera los resultados. Hoy no existe arnés, así que esta skill describe cómo construirlo."
 ---
 
 # Prueba dorada del pipeline DSP

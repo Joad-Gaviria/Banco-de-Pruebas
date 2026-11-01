@@ -1,5 +1,5 @@
 ---
-description: Implementa cambios en la interfaz PyQt6 y en el análisis offline de Python. Úsalo para tocar el parseo serie, las gráficas, la exportación de sesiones o los scripts de análisis. Ejemplos: "añade una columna al CSV de sesión", "la gráfica del espectro no muestra la línea de umbral", "cambia el parseo de la línea PICO para aceptar decimales con coma".
+description: "Implementa cambios en la interfaz PyQt6 y en el análisis offline de Python. Úsalo para tocar el parseo serie, las gráficas, la exportación de sesiones o los scripts de análisis. Ejemplos: 'añade una columna al CSV de sesión', 'la gráfica del espectro no muestra la línea de umbral', 'cambia el parseo de la línea PICO para aceptar decimales con coma'."
 mode: all
 permissions:
   - action: edit

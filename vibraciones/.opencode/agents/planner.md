@@ -1,5 +1,5 @@
 ---
-description: Planifica cambios sin editar nada. Úsalo para analizar el impacto de una modificación, entender cómo está montado el pipeline SHM o preparar un plan antes de tocar código. Ejemplos: "haz un plan para añadir un modo de muestreo a 200 Hz", "¿qué se rompe si cambio el formato de la línea PICO?", "revisa cómo está organizado el análisis offline".
+description: "Planifica cambios sin editar nada. Úsalo para analizar el impacto de una modificación, entender cómo está montado el pipeline SHM o preparar un plan antes de tocar código. Ejemplos: 'haz un plan para añadir un modo de muestreo a 200 Hz', '¿qué se rompe si cambio el formato de la línea PICO?', 'revisa cómo está organizado el análisis offline'."
 mode: all
 permissions:
   - action: edit

@@ -1,5 +1,5 @@
 ---
-description: Implementa cambios en el firmware del STM32H723 dentro de los bloques USER CODE. Úsalo para tocar el pipeline SHM, la calibración, la detección de picos o la inicialización. Ejemplos: "ajusta el umbral de picos a 0.003 g", "añade una línea de diagnóstico al protocolo", "revisa por qué la calibración acepta un pico con 2 de 5 mediciones".
+description: "Implementa cambios en el firmware del STM32H723 dentro de los bloques USER CODE. Úsalo para tocar el pipeline SHM, la calibración, la detección de picos o la inicialización. Ejemplos: 'ajusta el umbral de picos a 0.003 g', 'añade una línea de diagnóstico al protocolo', 'revisa por qué la calibración acepta un pico con 2 de 5 mediciones'."
 mode: all
 permissions:
   - action: edit
