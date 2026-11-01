@@ -1,0 +1,11 @@
+# Artefactos de compilación y empaquetado (regenerables, ~1 GB)
+build/
+dist/
+Debug/
+
+# Estado del workspace de STM32CubeIDE
+.metadata/
+
+# Caché de Python
+__pycache__/
+*.pyc

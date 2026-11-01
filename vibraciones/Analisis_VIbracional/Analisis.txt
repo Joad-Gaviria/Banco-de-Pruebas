@@ -1,0 +1,82 @@
+================================================================================
+ANÁLISIS COMPARATIVO: SESIÓN GOLPETEO vs SESIÓN REPOSO
+================================================================================
+
+✓ Datos cargados desde el directorio local:
+  - Golpeteo: 578 registros
+  - Reposo: 1409 registros
+
+================================================================================
+PROCESAMIENTO DE ESPECTROS
+================================================================================
+
+================================================================================
+ESTADÍSTICAS COMPARATIVAS
+================================================================================
+
+--- GOLPETEO ---
+       Espectro  Pico Principal (Hz)  Magnitud Pico (g)  Energía Total    RMS (g)  Num. Picos  Ancho Banda (Hz)  DI Modificado
+count  10.00000            10.000000          10.000000      10.000000  10.000000   10.000000         10.000000      10.000000
+mean    4.50000             9.140600           0.024881       0.299348   0.015989    8.000000         19.414200       0.023962
+std     3.02765             5.915453           0.003560       0.016286   0.000955    0.666667          0.210156       0.002541
+min     0.00000             2.734000           0.021343       0.275752   0.014836    7.000000         19.140000       0.019592
+25%     2.25000             5.176000           0.022912       0.285817   0.015160    8.000000         19.336000       0.022524
+50%     4.50000             6.933500           0.023758       0.300720   0.015867    8.000000         19.336000       0.023734
+75%     6.75000            13.378750           0.025500       0.311200   0.016521    8.000000         19.531750       0.025324
+max     9.00000            19.141000           0.033458       0.321129   0.017643    9.000000         19.727000       0.028215
+
+--- REPOSO ---
+       Espectro  Pico Principal (Hz)  Magnitud Pico (g)  Energía Total    RMS (g)  Num. Picos  Ancho Banda (Hz)  DI Modificado
+count  20.00000            20.000000          20.000000      20.000000  20.000000   20.000000         20.000000      20.000000
+mean    9.50000             8.271500           0.024608       0.281771   0.014905   10.000000         19.502250       0.028238
+std     5.91608             5.247814           0.002510       0.013145   0.000678    3.741657          0.324915       0.010952
+min     0.00000             0.195000           0.020622       0.263575   0.013819    4.000000         18.555000       0.011347
+25%     4.75000             5.615250           0.022981       0.272183   0.014378    8.000000         19.482250       0.022903
+50%     9.50000             7.129000           0.024270       0.280245   0.014877    9.000000         19.532000       0.024438
+75%    14.25000            10.058500           0.026192       0.290013   0.015287   11.000000         19.727000       0.030944
+max    19.00000            19.336000           0.029774       0.308865   0.016254   19.000000         19.727000       0.054901
+
+--------------------------------------------------------------------------------
+COMPARACIÓN DE MEDIAS:
+--------------------------------------------------------------------------------
+
+            Métrica  Golpeteo    Reposo    Δ %
+Pico Principal (Hz)  9.140600  8.271500  10.51
+  Magnitud Pico (g)  0.024881  0.024608   1.11
+      Energía Total  0.299348  0.281771   6.24
+            RMS (g)  0.015989  0.014905   7.27
+         Num. Picos  8.000000 10.000000 -20.00
+   Ancho Banda (Hz) 19.414200 19.502250  -0.45
+      DI Modificado  0.023962  0.028238 -15.14
+
+✓ Archivo independiente guardado: C:\Users\joadj\OneDrive\Escritorio\Universidad\9 semestre\Taller\Sismografo\Sismografo_VSCODE\Analisis_VIbracional\outputs\01_Espectros_Promediados_Comparativos.png
+✓ Archivo de métricas estadisticas guardado: C:\Users\joadj\OneDrive\Escritorio\Universidad\9 semestre\Taller\Sismografo\Sismografo_VSCODE\Analisis_VIbracional\outputs\02_Metricas_Estadisticas_Barras.png
+✓ Gráfica 3 guardada: C:\Users\joadj\OneDrive\Escritorio\Universidad\9 semestre\Taller\Sismografo\Sismografo_VSCODE\Analisis_VIbracional\outputs\03_Zoom_Bajas_Frecuencias.png
+
+================================================================================
+CONCLUSIONES Y HALLAZGOS CLAVE
+================================================================================
+
+✓ El sistema fue capaz de identificar cambios en la respuesta vibracional 
+  de la estructura sometida a diferentes condiciones de operación.
+
+✓ La excitación controlada (Golpeteo) generó cambios observables:
+  
+  • Energía espectral: ↑ +6.2%
+  • Amplitud RMS: ↑ +7.3%
+  • Damage Index: ↑ -15.1%
+  
+✓ Los resultados validan el funcionamiento de la cadena de adquisición 
+  y procesamiento propuesta.
+
+✓ La detección de múltiples picos modales demuestra sensibilidad suficiente 
+  para capturar cambios dinámicos en la estructura.
+
+✓ Archivos de salida generados en la carpeta 'outputs':
+  1. 01_Analisis_Comparativo_Golpeteo_vs_Reposo.png
+  2. 02_Espectros_Individuales_y_Distribucion.png
+  3. 03_Zoom_Bajas_Frecuencias.png
+
+================================================================================
+Análisis completado exitosamente
+================================================================================
