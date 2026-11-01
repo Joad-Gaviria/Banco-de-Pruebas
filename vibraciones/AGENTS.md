@@ -15,7 +15,7 @@ El objetivo es **identificar cambios en la respuesta vibracional**, no diagnosti
 | `Interfaz/` | Aplicación PyQt6 (`Interfaz.py`); `Interfaz/Logo/` lo usa el empaquetado |
 | `Analisis_VIbracional/` | Análisis offline, CSV de sesiones y `outputs/` |
 | `Sesiones/` | CSV de sesiones capturadas |
-| `Markdown/` | Documentación temática previa |
+| `Markdown/` | Documentación temática previa y material histórico: `CREAR_EJECUTABLE.md`, `OPTIMIZACION_DETECCION_PICOS.md` (valores viejos, ver `docs/dsp-pipeline.md`), `Desarrollo.md` (prompt del paper) |
 | `tools/` | Build headless (`build-headless.ps1`, `descubrir-toolchain.ps1`); `toolchain.local.ps1` es local e ignorado |
 | `Drivers/`, `Middlewares/`, `Debug/`, `build/`, `dist/` | Generados: no editar a mano |
 
