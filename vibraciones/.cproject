@@ -88,7 +88,7 @@
 					</folderInfo>
 					<sourceEntries>
 						<entry excluding="CMSIS/DSP/Source|CMSIS/DSP/Examples|CMSIS/DSP/Source/SupportFunctions/arm_bubble_sort_f32.c|CMSIS/DSP/Source/SupportFunctions/arm_bitonic_sort_f32.c" flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="Drivers"/>
-						<entry flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="Core"/>
+						<entry excluding="Src/display_manager.c" flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="Core"/>
 						<entry flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="Middlewares"/>
 						<entry flags="VALUE_WORKSPACE_PATH|RESOLVED" kind="sourcePath" name="USB_DEVICE"/>
 					</sourceEntries>
