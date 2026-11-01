@@ -1,0 +1,11 @@
+# Normaliza el fin de línea: se guarda LF y se hace checkout según la plataforma.
+* text=auto
+
+# Scripts de PowerShell: CRLF para Windows PowerShell 5.1.
+*.ps1 text eol=crlf
+
+# Binarios: no normalizar.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.pdf binary
