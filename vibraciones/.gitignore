@@ -9,3 +9,6 @@ Debug/
 # Caché de Python
 __pycache__/
 *.pyc
+
+# Rutas locales de la toolchain (generadas por tools/descubrir-toolchain.ps1)
+tools/toolchain.local.ps1
