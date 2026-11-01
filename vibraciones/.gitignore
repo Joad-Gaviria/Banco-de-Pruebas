@@ -6,6 +6,9 @@ Debug/
 # Estado del workspace de STM32CubeIDE
 .metadata/
 
+# Configuración de toolchain del IDE: derivada de la máquina y cambia en cada build
+.settings/language.settings.xml
+
 # Caché de Python
 __pycache__/
 *.pyc
