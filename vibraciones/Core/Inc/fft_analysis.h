@@ -13,20 +13,17 @@
 #include <math.h>
 
 /* =========================================================
- *  fft.h  —  Librería FFT portable para STM32
- *  Algoritmo: Cooley-Tukey radix-2 DIT (in-place)
+ *  fft_analysis.h  —  Envoltorio de FFT real sobre CMSIS-DSP
+ *  Implementación: arm_rfft_fast_f32() (CFFT radix-4/8 de ARM)
  *  Entrada:   señal real (float) de N puntos, N = potencia de 2
  *  Salida:    magnitud y fase por bin de frecuencia
+ *
+ *  Depende de ThirdParty/CMSIS-DSP (include paths ya en .cproject).
+ *  La API no cambió respecto a la versión Cooley-Tukey propia.
  * ========================================================= */
 
 /* Tamaños soportados: 64, 128, 256, 512, 1024, 2048 */
 #define FFT_MAX_SIZE  2048
-
-/* Estructura que representa un número complejo */
-typedef struct {
-    float real;
-    float imag;
-} FFT_Complex;
 
 /* Resultado por bin de frecuencia */
 typedef struct {
@@ -37,10 +34,13 @@ typedef struct {
 /* ── API principal ─────────────────────────────────────── */
 
 /**
- * @brief  Calcula la FFT de una señal real.
+ * @brief  Calcula la FFT de una señal real (magnitud + fase).
+ *
+ * Envoltorio de FFT_CalcularEspectro() con fase activada.
  *
  * @param  entrada    Buffer de N muestras float (señal del acelerómetro).
- *                    IMPORTANTE: el buffer se usa como scratchpad y se modifica.
+ *                    IMPORTANTE: la RFFT de ARM es in-place, así que este
+ *                    buffer se modifica y queda inservible como señal.
  * @param  salida     Buffer de salida con N/2 bins (solo mitad útil del espectro).
  * @param  N          Número de puntos. DEBE ser potencia de 2 (64..2048).
  * @param  fs_hz      Frecuencia de muestreo en Hz (para calcular frecuencia de cada bin).
@@ -50,6 +50,18 @@ typedef struct {
  */
 int FFT_Calcular(float *entrada, FFT_Bin *salida, uint32_t N,
                  float fs_hz, float *freq_bins);
+
+/**
+ * @brief  Igual que FFT_Calcular(), pero permite omitir el cálculo de fase.
+ *
+ * Como la fase no interviene en el Damage Index, Welch solo la necesita de
+ * una ventana. Con `calcular_fase = 0` se ahorra un arm_atan2_f32() por bin
+ * y las fases de salida quedan a 0.
+ *
+ * @param  calcular_fase  1 = calcular fase (como FFT_Calcular), 0 = omitirla.
+ */
+int FFT_CalcularEspectro(float *entrada, FFT_Bin *salida, uint32_t N,
+                         float fs_hz, float *freq_bins, int calcular_fase);
 
 /**
  * @brief  Encuentra el bin de mayor magnitud (frecuencia dominante).

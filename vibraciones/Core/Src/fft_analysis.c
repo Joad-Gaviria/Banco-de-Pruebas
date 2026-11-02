@@ -3,15 +3,17 @@
  *
  *  Created on: 27/03/2026
  *      Author: joadj
+ *
+ *  Envoltorio de la FFT real sobre CMSIS-DSP (arm_rfft_fast_f32).
+ *  Sustituye la implementación propia Cooley-Tukey radix-2: ARM usa
+ *  CFFT radix-4/8 con tablas de twiddles en flash y la FPU del M7.
+ *
+ *  La API pública (FFT_Calcular / FFT_FrecuenciaDominante / FFT_Normalizar)
+ *  no cambia, así que shm.c y main.c siguen igual.
  */
 
-
 #include "fft_analysis.h"
-#include <string.h>   /* memcpy */
-
-/* ── Constantes ────────────────────────────────────────── */
-#define PI       3.14159265358979323846f
-#define DOS_PI   6.28318530717958647692f
+#include "arm_math.h"
 
 /* ── Helpers internos ──────────────────────────────────── */
 
@@ -24,167 +26,85 @@ static int es_potencia_de_2(uint32_t n)
     return (n >= 2) && ((n & (n - 1)) == 0);
 }
 
-/**
- * Calcula log2 entero de n (n debe ser potencia de 2).
- */
-static uint32_t log2_entero(uint32_t n)
-{
-    uint32_t log = 0;
-    while (n > 1) { n >>= 1; log++; }
-    return log;
-}
+/* ── Estado interno de la RFFT ─────────────────────────── */
 
-/**
- * Bit-reversal permutation.
- * Reordena el array complejo buf[N] según el índice con bits invertidos.
- * Esto es necesario para que el algoritmo DIT trabaje in-place.
- *
- * Ejemplo con N=8 (3 bits):
- *   índice 0 (000) → 0 (000)   sin cambio
- *   índice 1 (001) → 4 (100)   intercambio
- *   índice 2 (010) → 2 (010)   sin cambio
- *   índice 3 (011) → 6 (110)   intercambio
- *   etc.
- */
-static void bit_reversal(FFT_Complex *buf, uint32_t N)
-{
-    uint32_t bits = log2_entero(N);
-
-    for (uint32_t i = 0; i < N; i++) {
-        /* Calcula el índice con bits invertidos */
-        uint32_t j = 0;
-        uint32_t tmp = i;
-        for (uint32_t b = 0; b < bits; b++) {
-            j = (j << 1) | (tmp & 1);
-            tmp >>= 1;
-        }
-        /* Intercambia solo una vez (i < j evita doble swap) */
-        if (i < j) {
-            FFT_Complex swap = buf[i];
-            buf[i] = buf[j];
-            buf[j] = swap;
-        }
-    }
-}
-
-/**
- * Núcleo FFT Cooley-Tukey radix-2 DIT in-place.
- *
- * Funciona en 3 niveles conceptuales:
- *
- *  1. BIT-REVERSAL: reordena las muestras.
- *
- *  2. BUTTERFLY STAGES: itera log2(N) etapas.
- *     En cada etapa el array se divide en grupos de tamaño 'len'.
- *     Cada grupo ejecuta len/2 "mariposas".
- *
- *  3. BUTTERFLY (mariposa):
- *     Dados dos elementos A y B, y un factor de giro W = e^(-j*2π*k/len):
- *       A' = A + W*B
- *       B' = A - W*B
- *     Esto combina los resultados de sub-FFTs más pequeñas.
- *
- *  Complejidad: O(N log N)  en lugar de O(N²) de la DFT directa.
- */
-static void fft_cooley_tukey(FFT_Complex *buf, uint32_t N)
-{
-    /* Paso 1: reordenar por bit-reversal */
-    bit_reversal(buf, N);
-
-    /* Paso 2: etapas de mariposas */
-    /* 'len' es el tamaño del grupo actual: 2, 4, 8, ..., N */
-    for (uint32_t len = 2; len <= N; len <<= 1)
-    {
-        /* Ángulo del factor de giro para esta etapa */
-        float ang = -DOS_PI / (float)len;
-
-        /* Factor de giro unitario W_len = e^(j*ang) */
-        FFT_Complex W_len = { cosf(ang), sinf(ang) };
-
-        /* Itera sobre todos los grupos de tamaño 'len' */
-        for (uint32_t i = 0; i < N; i += len)
-        {
-            /* Factor de giro acumulado W = W_len^k */
-            FFT_Complex W = { 1.0f, 0.0f };
-
-            /* Mariposas dentro del grupo */
-            for (uint32_t k = 0; k < len / 2; k++)
-            {
-                /* Elementos de la mariposa */
-                FFT_Complex *A = &buf[i + k];
-                FFT_Complex *B = &buf[i + k + len / 2];
-
-                /* W * B  (multiplicación compleja) */
-                FFT_Complex WB = {
-                    W.real * B->real - W.imag * B->imag,
-                    W.real * B->imag + W.imag * B->real
-                };
-
-                /* Mariposa: A' = A + WB,  B' = A - WB */
-                B->real = A->real - WB.real;
-                B->imag = A->imag - WB.imag;
-                A->real = A->real + WB.real;
-                A->imag = A->imag + WB.imag;
-
-                /* Avanza el factor de giro: W *= W_len */
-                float Wr_new = W.real * W_len.real - W.imag * W_len.imag;
-                float Wi_new = W.real * W_len.imag + W.imag * W_len.real;
-                W.real = Wr_new;
-                W.imag = Wi_new;
-            }
-        }
-    }
-}
-
-/* ── Buffer interno estático ───────────────────────────── */
 /*
- * Se usa un buffer estático para no hacer malloc.
- * No es reentrant, pero en un micro sin RTOS es seguro.
+ * Instancia de ARM inicializada una sola vez por tamaño: se reinicializa
+ * únicamente si el llamador cambia N (el firmware siempre usa SHM_N = 512,
+ * pero la API documenta 64..2048).
+ *
+ * No es reentrante, igual que antes; en un micro sin RTOS es seguro.
  */
-static FFT_Complex _buf[FFT_MAX_SIZE];
+static arm_rfft_fast_instance_f32 _inst;
+static uint32_t                    _inst_n = 0;
+
+/*
+ * Salida intercalada de la RFFT: N floats.
+ *   _out[0]           = DC           (k = 0)
+ *   _out[1]           = Nyquist      (k = N/2, se descarta)
+ *   _out[2k], [2k+1]  = re, im del bin k
+ */
+static float _out[FFT_MAX_SIZE];
 
 /* ── Implementación de la API pública ──────────────────── */
 
 int FFT_Calcular(float *entrada, FFT_Bin *salida, uint32_t N,
                  float fs_hz, float *freq_bins)
 {
+    /* Envoltorio histórico: magnitud + fase (comportamiento original) */
+    return FFT_CalcularEspectro(entrada, salida, N, fs_hz, freq_bins, 1);
+}
+
+int FFT_CalcularEspectro(float *entrada, FFT_Bin *salida, uint32_t N,
+                         float fs_hz, float *freq_bins, int calcular_fase)
+{
     /* Validación de entrada */
-    if (!es_potencia_de_2(N) || N > FFT_MAX_SIZE) {
+    if (!es_potencia_de_2(N) || N > FFT_MAX_SIZE ||
+        entrada == NULL || salida == NULL) {
         return -1;
     }
 
-    /* ── Copiar señal real al buffer complejo ── */
-    /*
-     * Para señal real, parte imaginaria = 0.
-     * La FFT de una señal real tiene simetría conjugada:
-     * X[N-k] = X[k]*, por eso solo usamos los primeros N/2 bins.
-     */
-    for (uint32_t i = 0; i < N; i++) {
-        _buf[i].real = entrada[i];
-        _buf[i].imag = 0.0f;
+    /* ── Inicializar la RFFT si cambió el tamaño ── */
+    if (_inst_n != N) {
+        if (arm_rfft_fast_init_f32(&_inst, N) != ARM_MATH_SUCCESS) {
+            return -1;
+        }
+        _inst_n = N;
     }
 
-    /* ── Ejecutar FFT ── */
-    fft_cooley_tukey(_buf, N);
-
-    /* ── Calcular magnitud y fase para cada bin útil ── */
-    /*
-     * Solo calculamos N/2 bins porque:
-     *  - El bin 0 es la componente DC (frecuencia 0 Hz)
-     *  - Los bins 1 .. N/2-1 son las frecuencias positivas
-     *  - Los bins N/2 .. N-1 son el espejo (frecuencias negativas)
-     *    y no aportan información nueva para señal real.
+    /* ── Ejecutar la RFFT de ARM ──
      *
-     * Frecuencia de cada bin k:  f_k = k * fs / N
+     * IMPORTANTE: arm_rfft_fast_f32() hace la CFFT in-place sobre 'entrada'
+     * (bit-reversal incluido), por eso el buffer de entrada se modifica.
+     * No normaliza: la escala 1/(N/2) sigue aplicándose en SHM_Welch().
      */
-    uint32_t N_2 = N / 2;
+    arm_rfft_fast_f32(&_inst, entrada, _out, 0);
 
-    for (uint32_t k = 0; k < N_2; k++) {
-        float re = _buf[k].real;
-        float im = _buf[k].imag;
+    /* ── Bin 0 (DC): valor real; su fase no es significativa ── */
+    salida[0].magnitud = fabsf(_out[0]);
+    salida[0].fase     = 0.0f;
+    if (freq_bins != NULL) {
+        freq_bins[0] = 0.0f;
+    }
 
-        salida[k].magnitud = sqrtf(re * re + im * im);
-        salida[k].fase     = atan2f(im, re);   /* radianes en [-π, π] */
+    /* ── Bins 1 .. N/2-1: frecuencias positivas ──
+     *
+     * El espejo (N/2 .. N-1) no aporta información nueva para señal real y
+     * el bin de Nyquist se descarta, igual que en la implementación anterior.
+     * Frecuencia de cada bin k: f_k = k * fs / N
+     */
+    for (uint32_t k = 1; k < N / 2; k++) {
+        float re = _out[2 * k];
+        float im = _out[2 * k + 1];
+
+        arm_sqrt_f32(re * re + im * im, &salida[k].magnitud);
+
+        if (calcular_fase) {
+            arm_atan2_f32(im, re, &salida[k].fase);   /* radianes en [-π, π] */
+        } else {
+            /* Welch solo usa la fase de una ventana: ahorra un atan2 por bin */
+            salida[k].fase = 0.0f;
+        }
 
         if (freq_bins != NULL) {
             freq_bins[k] = (float)k * fs_hz / (float)N;
@@ -202,7 +122,7 @@ float FFT_FrecuenciaDominante(const FFT_Bin *salida, uint32_t N_2, float fs_hz)
     /*
      * Ignoramos el bin 0 (DC) porque suele ser el mayor
      * y no representa una frecuencia de vibración real.
-     * Empezamos desde k=1.
+     * Empezamos desde k = 1.
      */
     for (uint32_t k = 1; k < N_2; k++) {
         if (salida[k].magnitud > mag_max) {
@@ -221,6 +141,8 @@ void FFT_Normalizar(FFT_Bin *salida, uint32_t N_2)
      * La FFT sin normalizar acumula la energía de N muestras.
      * Dividir por N/2 escala la magnitud al rango de la señal original.
      * El factor 2 compensa el espejo descartado (bins N/2..N-1).
+     *
+     * No se usa arm_scale_f32() porque FFT_Bin intercala magnitud y fase.
      */
     float escala = 1.0f / (float)N_2;
     for (uint32_t k = 0; k < N_2; k++) {
