@@ -649,12 +649,18 @@ def escribir_resumen(ruta, ruta_log, metadatos, ciclos, resumenes, eventos,
             lineas.append("- **Bloques incompletos segun `ESPECTRO_FIN`**: {}".format(
                 ", ".join(str(i) for i in declarados_mal)))
     if raw_hz:
-        referencia = raw_ref if raw_ref else 100.0
-        tolerancia = max(2.0, 0.3 * referencia)
-        estado = "OK" if abs(raw_hz - referencia) <= tolerancia else "REVISAR"
-        lineas.append("- Tasa estimada de lineas `RAW`: **{:.1f} Hz** "
-                      "(referencia {:.0f} Hz, {})".format(
-                          raw_hz, referencia, estado))
+        if raw_ref:
+            tolerancia = max(2.0, 0.3 * raw_ref)
+            estado = "OK" if abs(raw_hz - raw_ref) <= tolerancia else "REVISAR"
+            lineas.append("- Tasa estimada de lineas `RAW`: **{:.1f} Hz** "
+                          "(referencia {:.0f} Hz, {})".format(
+                              raw_hz, raw_ref, estado))
+        else:
+            # Sin [BOOT] no se conoce la decimacion: no inventar la referencia.
+            lineas.append("- Tasa estimada de lineas `RAW`: **{:.1f} Hz** "
+                          "(sin referencia: el log no incluye `[BOOT]`; "
+                          "usa `CMD:CALIB` al inicio para que se reimprima)".format(
+                              raw_hz))
     if corruptas:
         lineas.append("- Lineas con caracteres corruptos: **{}**".format(corruptas))
     if huecos_lista:
