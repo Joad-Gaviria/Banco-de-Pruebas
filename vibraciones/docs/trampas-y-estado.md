@@ -34,6 +34,20 @@ editar.
 - Documentos que dicen solo **"LIS3DH"**: el sensor de respaldo es LIS3DSH
   (ver [firmware](firmware.md)).
 
+## Trampas de la cadena de muestreo
+
+- **La pantalla baja la fs real**: el refresco de la ST7735 bloquea el lazo
+  ~100 ms cada 500 ms, lo que deja la fs real en ~84 Hz y estira las
+  frecuencias ~18 %. Durante capturas: `CMD:PANTALLA 0`.
+- **MPU6050 a 10 Hz (corregido)**: `CONFIG = 0x01` deja el DLPF activo y el
+  reloj interno en 1 kHz, así que el antiguo `SMPLRT_DIV = 99` daba
+  `1000/100 = 10 Hz`, no 100 Hz (el comentario original usaba 10 kHz, que solo
+  vale con el DLPF desactivado). Ahora es `SMPLRT_DIV = 4` → 200 Hz. No volver
+  a 99 con el DLPF activo: la señal tendría escalera de 10 Hz y el espectro no
+  sería válido.
+- **ODR del LIS3DSH > fs del lazo**: está en 400 Hz (`CTRL_REG4 = 0x7F`) a
+  propósito; con ODR igual a la fs se repiten muestras por batido de relojes.
+
 ## Dos "Damage Index" distintos
 
 - **DI del firmware**: `|f_actual − f_ref| / f_ref`, umbrales 2 % / 5 %.
@@ -56,8 +70,8 @@ python Interfaz/Interfaz.py
 ## Empaquetado del ejecutable
 
 - Empaquetar con `python build.py` → `dist/MONUMENTA_SPECTRA.exe`.
-- **No usar `MONUMENTA_SPECTRA.spec`**: tiene rutas absolutas de esta máquina.
-  Preferir siempre `build.py`.
+- `MONUMENTA_SPECTRA.spec` se eliminó del repositorio: tenía rutas absolutas de
+  una máquina concreta. Empaquetar siempre con `build.py`.
 - `build.py` incluye `Interfaz/Logo/`, **no** la carpeta `Logo/` de la raíz.
   **No eliminar `Interfaz/Logo`.**
 

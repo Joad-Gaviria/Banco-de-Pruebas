@@ -17,6 +17,7 @@ El objetivo es **identificar cambios en la respuesta vibracional**, no diagnosti
 | `Sesiones/` | CSV de sesiones capturadas |
 | `Markdown/` | Documentación temática previa y material histórico: `CREAR_EJECUTABLE.md`, `OPTIMIZACION_DETECCION_PICOS.md` (valores viejos, ver `docs/dsp-pipeline.md`), `Desarrollo.md` (prompt del paper) |
 | `tools/` | Build headless (`build-headless.ps1`, `descubrir-toolchain.ps1`); `toolchain.local.ps1` es local e ignorado |
+| `ThirdParty/CMSIS-DSP/` | Copia vendorizada de CMSIS-DSP 1.17.0 (solo las fuentes necesarias); ver su `README.md` |
 | `Drivers/`, `Middlewares/`, `Debug/`, `build/`, `dist/` | Generados: no editar a mano |
 
 **Fuente de verdad:** este directorio (`Sismografo_VSCODE/`, repo Git, rama `main`). `SHM_Patrimonio/` y `SpectroCosmos/` **no** lo son; ver `docs/trampas-y-estado.md`.
@@ -26,7 +27,7 @@ El objetivo es **identificar cambios en la respuesta vibracional**, no diagnosti
 - Compilar con **STM32CubeIDE 1.16.1** (GNU Tools for STM32 14.3.rel1) o con `tools/build-headless.ps1`. `arm-none-eabi-gcc` y `make` no están en el PATH y no se invocan a mano; `Debug/` es generado.
 - El código propio vive únicamente dentro de bloques `USER CODE BEGIN/END`; `.ioc` es la configuración de CubeMX.
 - `Drivers/` y `Middlewares/ST/` son generados: no modificarlos.
-- Solo se compila `display_manager_enhanced.c`: `display_manager.c` está **excluido explícitamente** en `.cproject` (configuración Debug) porque define los mismos símbolos (duplicate symbols).
+- Solo existe `display_manager_enhanced.c`. El antiguo `display_manager.c` se eliminó porque definía los mismos símbolos (duplicate symbols); no recuperarlo de Git sin excluirlo del build.
 - Sensor principal MPU6050 en I2C2; fallback LIS3DSH en I2C1 (`sensor_activo`).
 
 ## Reglas de oro de la comunicación serie

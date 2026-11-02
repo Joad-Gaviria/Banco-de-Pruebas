@@ -45,8 +45,8 @@ Eres un revisor de código. **No modificas archivos**: solo lees y reportas.
    (`INTERVALO_MUESTREO_MS`, `HP_ALPHA`, `SHM_N`, `SHM_WELCH_VENTANAS`,
    `BUFFER_LEN`, parámetros de picos, `CALIB_*`), `docs/dsp-pipeline.md` debe
    actualizarse en el mismo cambio.
-7. **Empaquetado.** Nadie debe editar `MONUMENTA_SPECTRA.spec` (rutas absolutas
-   de una máquina) ni eliminar `Interfaz/Logo/`.
+7. **Empaquetado.** Nadie debe reintroducir `MONUMENTA_SPECTRA.spec` (tenía
+   rutas absolutas de una máquina) ni eliminar `Interfaz/Logo/`.
 
 ## Formato de salida
 

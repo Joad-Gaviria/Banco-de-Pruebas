@@ -50,8 +50,8 @@ deja log grepable ni comprueba que el IDE esté cerrado.
 
 **No ejecutes `make` directamente sobre `Debug/`.** Los `makefile` y
 `subdir.mk` son generados y pueden estar desactualizados respecto a `.cproject`
-(por ejemplo, con la exclusión de `display_manager.c`). Es opcional y riesgoso:
-solo como diagnóstico, nunca como build de referencia.
+(por ejemplo, tras añadir `ThirdParty`). Es opcional y riesgoso: solo como
+diagnóstico, nunca como build de referencia.
 
 ## Flashear
 
@@ -64,7 +64,7 @@ solo como diagnóstico, nunca como build de referencia.
 
 | Síntoma | Causa probable |
 | --- | --- |
-| *multiple definition* de `DisplayManager_Init`, `UpdateSensorData`, `ShowMessage`, `Clear`, `ShowCalibration`, `ShowSHMResult` | Desapareció la exclusión de `display_manager.c` en `.cproject` (configuración Debug, entrada `Core`); solo debe compilarse `display_manager_enhanced.c` |
+| *multiple definition* de `DisplayManager_Init`, `UpdateSensorData`, `ShowMessage`, `Clear`, `ShowCalibration`, `ShowSHMResult` | Alguien recuperó `Core/Src/display_manager.c` de Git; solo debe existir `display_manager_enhanced.c`. Borrarlo o excluirlo del build |
 | El cambio desaparece tras regenerar | Se editó fuera de los bloques `USER CODE BEGIN/END` |
 | Faltan símbolos del HAL | Se tocó `Drivers/` o `Middlewares/ST/`, que son generados |
 

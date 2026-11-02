@@ -53,34 +53,55 @@ de archivos). Invocar `make` sobre ellos reproduce una foto vieja de la
 configuración y puede compilar archivos que ya están excluidos. Solo como
 diagnóstico, nunca como build de referencia.
 
+## CMSIS-DSP vendorizado
+
+- `ThirdParty/CMSIS-DSP/` es una copia **parcial** de CMSIS-DSP 1.17.0 (tag
+  `v1.17.0`) con `Include/`, `PrivateInclude/` y solo los `.c` que usa el
+  firmware. Detalle, procedencia y lista de archivos en su `README.md`.
+- Se versiona a propósito: no se instala por el gestor de packs de CubeMX (que
+  escribe en `Drivers/` y falla con `ProjectManager.LibraryCopy=1`).
+- `.cproject` ya la declara en Debug y Release: include paths
+  `../ThirdParty/CMSIS-DSP/Include` y `.../PrivateInclude`, y la carpeta
+  `ThirdParty` como *source folder*.
+- **No** se define `ARM_MATH_CM7`: desde CMSIS-DSP 1.10 el core se deduce de los
+  macros del compilador.
+- No se editan sus archivos a mano: para actualizar, se reemplaza la copia y se
+  actualiza `VERSION.txt`.
+
 ## Generación de código
 
 - `Sismografo.ioc` es la configuración de CubeMX. Al regenerar, el código propio
   debe permanecer dentro de los bloques `USER CODE BEGIN/END`.
 - `Drivers/` y `Middlewares/ST/` son generados: no modificarlos ni revisarlos
   salvo necesidad real.
+- Regenerar `.cproject` **borra** los include paths y la entrada `ThirdParty`.
+  Reaplicarlos después.
 
-## Trampa: `display_manager` duplicado
+## `display_manager` duplicado (resuelto)
 
-- **Solo `display_manager_enhanced.c` se compila.** El build gestionado incluye
-  todos los `.c` de `Core/Src`, así que la exclusión es **explícita**:
-  `.cproject` → configuración **Debug** → entrada `Core` con
-  `excluding="Src/display_manager.c"` (equivalente a *clic derecho →
-  Resource Configurations → Exclude from Build*).
-- `display_manager.c` define los mismos símbolos (`DisplayManager_Init`,
-  `UpdateSensorData`, `ShowMessage`, `Clear`, `ShowCalibration`,
-  `ShowSHMResult`); si se quita la exclusión, el enlace falla con *multiple
-  definition* y `collect2: error: ld returned 1 exit status`.
-- La exclusión está **solo en la configuración Debug**. Release no la tiene y
-  fallaría igual si se compila.
-- Si tras regenerar `.cproject` la exclusión desaparece, hay que volver a
-  añadirla: no es una suposición, es configuración del IDE.
+- Solo existe `display_manager_enhanced.c`. El antiguo `display_manager.c` se
+  eliminó del repositorio porque definía los mismos símbolos
+  (`DisplayManager_Init`, `UpdateSensorData`, `ShowMessage`, `Clear`,
+  `ShowCalibration`, `ShowSHMResult`) y rompía el enlace con *multiple
+  definition*.
+- Ya no hay exclusión en `.cproject`: no queda nada que excluir.
+- Si alguien recupera el archivo de Git (`git show <commit>:Core/Src/display_manager.c`),
+  debe volver a excluirlo del build o borrarlo otra vez.
 - `st7735_text.c` y `st7735_text_enhanced.c` **sí** se compilan ambos.
 
 ## Sensores
 
 - Sensor principal: **MPU6050 en I2C2**.
 - Fallback: **LIS3DSH en I2C1**, seleccionado por la variable `sensor_activo`.
+- El banner `[BOOT]` informa cuál quedó activo (`sensor=MPU6050|LIS3DSH|NINGUNO`)
+  y se reimprime con `CMD:CALIB` (ver [protocolo-serie](protocolo-serie.md)).
+- LIS3DSH: `CTRL_REG4 = 0x7F` → **ODR 400 Hz**, BDU y XYZ; `CTRL_REG5 = 0x00`
+  → ±2 g, BW 800 Hz. El ODR va por encima de la fs del lazo (100 Hz) para que
+  cada sondeo lea una muestra nueva.
+- MPU6050: `CONFIG = 0x01` (DLPF 184 Hz → reloj interno de 1 kHz) y
+  `SMPLRT_DIV = 4` → **ODR 200 Hz**, el doble de la fs del lazo. El divisor
+  anterior (99) daba 10 Hz con el DLPF activo, no 100 Hz (ver
+  [trampas-y-estado](trampas-y-estado.md)).
 - La documentación que dice únicamente "LIS3DH" está desactualizada: el chip de
   respaldo es LIS3DSH y convive con el MPU6050.
 
@@ -96,6 +117,6 @@ diagnóstico, nunca como build de referencia.
 | --- | --- |
 | `Core/Src/main.c` | Inicialización, `_write()`, calibración (`CALIB_*`) |
 | `Core/Src/shm.c`, `Core/Inc/shm.h` | Pipeline SHM, Welch, detección de picos |
-| `Core/Src/fft_analysis.c`, `Core/Inc/fft_analysis.h` | FFT Cooley-Tukey radix-2 |
-| `Core/Src/display_manager_enhanced.c` | Interfaz de la pantalla (el único que se compila; `display_manager.c` está excluido en `.cproject`) |
+| `Core/Src/fft_analysis.c`, `Core/Inc/fft_analysis.h` | Envoltorio de la FFT real sobre CMSIS-DSP (`arm_rfft_fast_f32`) con la API `FFT_Calcular` |
+| `Core/Src/display_manager_enhanced.c` | Interfaz de la pantalla (el antiguo `display_manager.c` se eliminó por duplicar símbolos) |
 | `Core/Src/mpu6050_driver.c`, `Core/Src/lis3dh_driver.c` | Drivers de sensores |

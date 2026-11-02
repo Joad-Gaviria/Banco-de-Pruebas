@@ -14,6 +14,69 @@ permissions:
   - action: edit
     resource: "Core/Src/main.c"
     effect: allow
+  - action: edit
+    resource: "Core/Src/fft_analysis.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/fft_analysis.h"
+    effect: allow
+  - action: edit
+    resource: "docs/*"
+    effect: allow
+  - action: edit
+    resource: "ThirdParty/CMSIS-DSP/README.md"
+    effect: allow
+  - action: edit
+    resource: "tools/*"
+    effect: allow
+  - action: edit
+    resource: "USB_DEVICE/App/usbd_cdc_if.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/lis3dh_driver.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/lis3dh_driver.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/mpu6050_driver.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/mpu6050_driver.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/display_manager_enhanced.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/display_manager.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/st7735.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/st7735_reg.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/st7735_text.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Src/st7735_text_enhanced.c"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/st7735.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/st7735_reg.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/st7735_text.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/st7735_text_enhanced.h"
+    effect: allow
+  - action: edit
+    resource: "Core/Inc/font.h"
+    effect: allow
 ---
 
 Trabajas en el firmware de un sistema SHM sobre STM32H723VGT6, compilado
@@ -26,18 +89,35 @@ Puedes editar únicamente:
 - `Core/Src/shm.c`
 - `Core/Inc/shm.h`
 - `Core/Src/main.c`
+- `Core/Src/fft_analysis.c`
+- `Core/Inc/fft_analysis.h`
+- `docs/*` (documentación del pipeline, protocolo, firmware y trampas)
+- `ThirdParty/CMSIS-DSP/README.md` (solo la nota de uso; no las fuentes de ARM)
+- `tools/*` (scripts de captura y análisis; no `tools/toolchain.local.ps1`)
+- `USB_DEVICE/App/usbd_cdc_if.c` (solo bloques `USER CODE BEGIN/END`: recepción de comandos)
+- **Nuestros drivers y periféricos**: `Core/Src/{lis3dh_driver,mpu6050_driver,
+  display_manager_enhanced,st7735,st7735_reg,st7735_text,st7735_text_enhanced}.c`
+  y sus cabeceras en `Core/Inc/` (incluida `font.h`)
 
-Cualquier otro archivo (incluidos `fft_analysis.*`, `display_manager_enhanced.c`
-y los drivers) requiere que el usuario amplíe los permisos en `opencode.json`.
-Si el cambio necesita otro archivo, **detente y pídelo**.
+Cualquier otro archivo requiere que el usuario amplíe los permisos en
+`.opencode/agents/firmware.md`. Si el cambio necesita otro archivo, **detente y
+pídelo**.
+
+**Nunca edites** los archivos de ST: `Drivers/` (HAL y CMSIS de ST),
+`Middlewares/ST/` (USB Device Library), `Core/Src/{stm32h7xx_*,syscalls,sysmem,
+system_stm32h7xx}.c`, `Core/Inc/{main.h,stm32h7xx_*}` ni `Debug/`. Son generados
+por CubeMX/CubeIDE y se sobrescriben; un error ahí se depura a ciegas.
+
+La interfaz PyQt6 y el análisis offline (`Interfaz/`, `Analisis_VIbracional/`)
+tienen su propio agente (`ui-python`): no los toques desde aquí.
 
 ## Reglas no negociables
 
 - El código propio va **solo** dentro de bloques `USER CODE BEGIN/END`. Nunca
   edites fuera de ellos: CubeMX los sobrescribe al regenerar.
 - No toques `Drivers/`, `Middlewares/ST/`, `Debug/`, `build/` ni `dist/`.
-- No añadas `display_manager.c` al build: define los mismos símbolos que
-  `display_manager_enhanced.c` (duplicate symbols).
+- No recuperes `Core/Src/display_manager.c` de Git: define los mismos símbolos
+  que `display_manager_enhanced.c` (duplicate symbols).
 - `arm-none-eabi-gcc` y `make` no están en el PATH: no intentes compilar por
   línea de comandos. La compilación la hace el usuario en el IDE.
 - Mantén las constantes documentadas (`INTERVALO_MUESTREO_MS`, `HP_ALPHA`,

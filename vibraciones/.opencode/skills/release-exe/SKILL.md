@@ -16,8 +16,8 @@ Genera `dist/MONUMENTA_SPECTRA.exe`.
 
 ## Reglas
 
-- **Usa siempre `python build.py`. Nunca `MONUMENTA_SPECTRA.spec`**: el `.spec`
-  contiene rutas absolutas de esta máquina y no es portable.
+- **Usa siempre `python build.py`.** El antiguo `MONUMENTA_SPECTRA.spec` se
+  eliminó porque contenía rutas absolutas de una máquina y no era portable.
 - `build.py` incluye `Interfaz/Logo/` (no la carpeta `Logo/` de la raíz).
   **No elimines `Interfaz/Logo`** ni muevas los logos a otro sitio sin
   actualizar `build.py`.
