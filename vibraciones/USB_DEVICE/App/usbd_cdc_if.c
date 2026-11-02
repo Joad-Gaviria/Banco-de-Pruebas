@@ -22,7 +22,7 @@
 #include "usbd_cdc_if.h"
 
 /* USER CODE BEGIN INCLUDE */
-
+#include <string.h>
 /* USER CODE END INCLUDE */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -95,7 +95,17 @@ uint8_t UserRxBufferHS[APP_RX_DATA_SIZE];
 uint8_t UserTxBufferHS[APP_TX_DATA_SIZE];
 
 /* USER CODE BEGIN PRIVATE_VARIABLES */
+/*
+ * Buffer de comandos recibidos por el CDC.
+ * El firmware imprime por USB y no tenía canal de entrada: aquí se acumula
+ * una línea (hasta CDC_CMD_MAX) y se avisa al lazo principal cuando está lista.
+ */
+#define CDC_CMD_MAX   64
 
+static char              _cmd_en_curso[CDC_CMD_MAX];
+static char              _cmd_lista[CDC_CMD_MAX];
+static uint16_t          _cmd_len = 0;
+static volatile uint8_t  _cmd_hay = 0;
 /* USER CODE END PRIVATE_VARIABLES */
 
 /**
@@ -264,6 +274,30 @@ static int8_t CDC_Control_HS(uint8_t cmd, uint8_t* pbuf, uint16_t length)
 static int8_t CDC_Receive_HS(uint8_t* Buf, uint32_t *Len)
 {
   /* USER CODE BEGIN 11 */
+  for (uint32_t i = 0; i < *Len; i++)
+  {
+    char c = (char)Buf[i];
+
+    if (c == '\r' || c == '\n')
+    {
+      if (_cmd_len > 0)
+      {
+        _cmd_en_curso[_cmd_len] = '\0';
+        memcpy(_cmd_lista, _cmd_en_curso, (size_t)_cmd_len + 1U);
+        _cmd_hay = 1;      /* el flag se pone al final: publica el buffer */
+        _cmd_len = 0;
+      }
+    }
+    else if (_cmd_len < (CDC_CMD_MAX - 1U))
+    {
+      _cmd_en_curso[_cmd_len++] = c;
+    }
+    else
+    {
+      _cmd_len = 0;        /* comando demasiado largo: descartar */
+    }
+  }
+
   USBD_CDC_SetRxBuffer(&hUsbDeviceHS, &Buf[0]);
   USBD_CDC_ReceivePacket(&hUsbDeviceHS);
   return (USBD_OK);
@@ -315,7 +349,30 @@ static int8_t CDC_TransmitCplt_HS(uint8_t *Buf, uint32_t *Len, uint8_t epnum)
 }
 
 /* USER CODE BEGIN PRIVATE_FUNCTIONS_IMPLEMENTATION */
+/**
+  * @brief  Devuelve el último comando recibido por el CDC, si hay uno.
+  * @param  dst  buffer destino (se escribe '\0')
+  * @param  max  tamaño del buffer destino
+  * @retval 1 si había comando, 0 si no
+  */
+int CDC_LeerComando(char *dst, uint16_t max)
+{
+  if (!_cmd_hay || (dst == NULL) || (max == 0U))
+  {
+    return 0;
+  }
 
+  uint16_t i = 0;
+  while ((i + 1U) < max && _cmd_lista[i] != '\0')
+  {
+    dst[i] = _cmd_lista[i];
+    i++;
+  }
+  dst[i] = '\0';
+
+  _cmd_hay = 0;
+  return 1;
+}
 /* USER CODE END PRIVATE_FUNCTIONS_IMPLEMENTATION */
 
 /**

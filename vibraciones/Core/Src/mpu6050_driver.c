@@ -57,14 +57,17 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c)
     MPU6050_WriteReg(hi2c, MPU6050_ACCEL_CONFIG, 0x00);
 
     // Configurar filtro paso-bajo digital (DLPF)
-    // CONFIG: DLPF_CFG = 1 (184 Hz bandwidth)
+    // CONFIG: DLPF_CFG = 1 (184 Hz bandwidth) -> reloj interno de muestreo 1 kHz
     MPU6050_WriteReg(hi2c, MPU6050_CONFIG, 0x01);
 
-    // Configurar divisor de muestreo para 100 Hz
-    // SMPLRT_DIV: 100 Hz = 10 kHz / (1 + 99) = 100 Hz
-    // Fórmula: fs = 100 kHz / (1 + SMPLRT_DIV)
-    // Para fs = 100 Hz: SMPLRT_DIV = 99
-    MPU6050_WriteReg(hi2c, MPU6050_SMPLRT_DIV, 99);
+    // Configurar divisor de muestreo. OJO con el reloj base:
+    //   fs = reloj_interno / (1 + SMPLRT_DIV)
+    //   reloj_interno = 1 kHz con el DLPF activo (8 kHz solo si DLPF_CFG = 0 o 7)
+    // Con el DLPF a 184 Hz el reloj es 1 kHz, así que el antiguo divisor 99
+    // daba 1000/(1+99) = 10 Hz, no 100 Hz.
+    // SMPLRT_DIV = 4 -> 200 Hz, el doble de la fs del lazo (100 Hz), para que
+    // cada sondeo reciba una muestra nueva (mismo criterio que el LIS3DSH).
+    MPU6050_WriteReg(hi2c, MPU6050_SMPLRT_DIV, 4);
 
     return 1;  // Inicialización exitosa
 }

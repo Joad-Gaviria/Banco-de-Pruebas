@@ -19,10 +19,18 @@
 #include <shm.h>
 #include <stdio.h>
 #include "stm32h7xx_hal.h"
+#include "arm_math.h" /* arm_mean_f32, arm_mult_f32, ... (define PI) */
 
 
-/* ── Constantes internas ───────────────────────────────── */
-#define PI      3.14159265358979323846f
+/* ── Depuración ────────────────────────────────────────── */
+/*
+ * 0 = no enviar una línea [DBG] por cada bin candidato. Son decenas de
+ * líneas de ~120 B por espectro y, sumadas al RAW a 100 Hz, pueden saturar
+ * el CDC y hacer perder líneas del espectro. Poner a 1 solo en banco.
+ */
+#ifndef SHM_DEBUG_DETALLE
+#define SHM_DEBUG_DETALLE  0
+#endif
 
 /* ── Buffers estáticos internos ────────────────────────── */
 /*
@@ -33,10 +41,17 @@
 /* Buffer de trabajo para una ventana individual */
 static float _ventana_work[SHM_N];
 
+/* Potencia (magnitud²) de la ventana en curso, para arm_add_f32 */
+static float _pot_ventana[SHM_N / 2];
+
 /* Buffer acumulador del espectro promediado */
 static float _acum_mag[SHM_N / 2];
-static float _acum_fase[SHM_N / 2];
-static FFT_Bin _fft_bin_tmp[SHM_N / 2];   /* ← este es el que falta */
+static float _acum_fase[SHM_N / 2];       /* fase de la primera ventana */
+static FFT_Bin _fft_bin_tmp[SHM_N / 2];   /* salida de FFT_Calcular por ventana */
+
+/* Ventana Hanning precalculada una sola vez con arm_hanning_f32() */
+static float   _hanning[SHM_N];
+static uint8_t _hanning_lista = 0;
 
 /* ── Buffer público del espectro Welch ── */
 FFT_Bin shm_espectro_publico[SHM_N / 2];
@@ -46,7 +61,7 @@ FFT_Bin shm_espectro_publico[SHM_N / 2];
  *  1. VENTANA HANNING
  * ══════════════════════════════════════════════════════════
  *
- * La ventana Hanning w(n) = 0.5 * (1 - cos(2π*n / (N-1)))
+ * La ventana Hanning w(n) = 0.5 * (1 - cos(2π*n / N))
  * tiene forma de campana: pesa 0 en los extremos y 1 en
  * el centro. Al multiplicar la señal por esta ventana antes
  * de la FFT, las discontinuidades en los bordes desaparecen,
@@ -55,12 +70,26 @@ FFT_Bin shm_espectro_publico[SHM_N / 2];
  * Efecto visual:
  *   Sin ventana:  pico en 2 Hz contamina bins de 1 y 3 Hz
  *   Con Hanning:  pico en 2 Hz queda contenido en su bin
+ *
+ * La ventana la genera arm_hanning_f32() una sola vez (2πn/N, la
+ * definición canónica de CMSIS) y se aplica con arm_mult_f32().
+ * Antes se usaba 2πn/(N-1) con cosf() por muestra; la diferencia en
+ * la forma de la ventana es <0.1 % y no desplaza bins.
  */
 void SHM_AplicarVentanaHanning(float *señal, uint32_t N)
 {
+	if (N == SHM_N) {
+		if (!_hanning_lista) {
+			arm_hanning_f32(_hanning, SHM_N);
+			_hanning_lista = 1;
+		}
+		arm_mult_f32(señal, _hanning, señal, SHM_N);
+		return;
+	}
+
+	/* Tamaño no previsto: misma fórmula que arm_hanning_f32 (2πn/N) */
 	for (uint32_t i = 0; i < N; i++) {
-		float w = 0.5f * (1.0f - cosf(2.0f * PI * (float)i / (float)(N - 1)));
-		señal[i] *= w;
+		señal[i] *= 0.5f * (1.0f - cosf(2.0f * PI * (float)i / (float)N));
 	}
 }
 
@@ -104,13 +133,9 @@ uint32_t SHM_Welch(const float *señal_larga, uint32_t n_muestras,
 	uint32_t paso = SHM_N * (100 - SHM_SOLAPAMIENTO) / 100;
 	uint32_t n_min = SHM_LongitudBufferWelch();
 
-	printf("    [W] n_muestras=%lu n_min=%lu paso=%lu\r\n",
-			(unsigned long)n_muestras,
-			(unsigned long)n_min,
-			(unsigned long)paso);
-
 	if (n_muestras < n_min){
-		printf("    [W] ERROR: buffer insuficiente\r\n");
+		printf("[W] ERROR: buffer insuficiente (n=%lu, minimo=%lu)\r\n",
+				(unsigned long)n_muestras, (unsigned long)n_min);
 		return 0;
 	}
 
@@ -119,6 +144,9 @@ uint32_t SHM_Welch(const float *señal_larga, uint32_t n_muestras,
 	memset(_acum_fase, 0, sizeof(_acum_fase));
 
 	uint32_t ventanas_ok = 0;
+	uint32_t ms_total = 0;
+	uint32_t ms_max   = 0;
+	uint32_t t_welch0 = HAL_GetTick();
 
 	for (uint32_t v = 0; v < SHM_WELCH_VENTANAS; v++)
 	{
@@ -126,34 +154,26 @@ uint32_t SHM_Welch(const float *señal_larga, uint32_t n_muestras,
 		uint32_t offset = v * paso;
 
 		/* ── Copiar ventana al buffer de trabajo ── */
-		for (uint32_t i = 0; i < SHM_N; i++) {
-			_ventana_work[i] = señal_larga[offset + i];
-		}
+		memcpy(_ventana_work, &señal_larga[offset], SHM_N * sizeof(float));
 
-		// Sacar la media
+		/* ── Sacar la media y restarla (elimina DC) ── */
 		float media = 0.0f;
-		for (uint32_t i = 0; i < SHM_N; i++) {
-			media += _ventana_work[i];
-		}
-		media /= (float)SHM_N;
-
-		// Restar la media (elimina DC)
-		for (uint32_t i = 0; i < SHM_N; i++) {
-			_ventana_work[i] -= media;
-		}
-
+		arm_mean_f32(_ventana_work, SHM_N, &media);
+		arm_offset_f32(_ventana_work, -media, _ventana_work, SHM_N);
 
 		/* ── Aplicar ventana Hanning ── */
 		SHM_AplicarVentanaHanning(_ventana_work, SHM_N);
 
-		/* ── Calcular FFT ── */
-		int ret = FFT_Calcular(_ventana_work, _fft_bin_tmp,
-				SHM_N, SHM_FS_HZ, NULL);
+		/* ── Calcular FFT (CMSIS-DSP dentro de FFT_CalcularEspectro) ──
+		 * La fase solo se usa de la primera ventana; en las demás se omite
+		 * para no pagar un arm_atan2_f32 por bin. */
+		int calcular_fase = (ventanas_ok == 0);
+		int ret = FFT_CalcularEspectro(_ventana_work, _fft_bin_tmp,
+				SHM_N, SHM_FS_HZ, NULL, calcular_fase);
 
-		uint32_t t1 = HAL_GetTick();
-		printf("    [W] ventana %lu: FFT_ret=%d  %lu ms\r\n",
-				(unsigned long)v, ret, (unsigned long)(t1 - t0));
-
+		uint32_t ms_ventana = HAL_GetTick() - t0;
+		ms_total += ms_ventana;
+		if (ms_ventana > ms_max) ms_max = ms_ventana;
 
 		if (ret != 0) continue;
 
@@ -164,36 +184,60 @@ uint32_t SHM_Welch(const float *señal_larga, uint32_t n_muestras,
 		 * potencias, no amplitudes.
 		 * Al final sacamos raíz del promedio para volver a magnitud.
 		 *
-		 * PROBLEMA 4: No acumular fase.
-		 * Promediar fases circulares en [-π, π] es problemático si varían de signo
-		 * entre ventanas (e.g., -π y +π representan lo mismo físicamente).
-		 * La fase no es crítica para el DI en SHM, así que se usa solo la fase
-		 * de la primera ventana como referencia. */
+		 * No se acumula fase: promediar fases circulares en [-π, π] es
+		 * problemático si varían de signo entre ventanas. La fase no es
+		 * crítica para el DI, así que se guarda la de la primera ventana. */
+		if (calcular_fase) {
+			for (uint32_t k = 0; k < SHM_N / 2; k++) {
+				_acum_fase[k] = _fft_bin_tmp[k].fase;
+			}
+		}
+
 		for (uint32_t k = 0; k < SHM_N / 2; k++) {
 			float m = _fft_bin_tmp[k].magnitud;
-			_acum_mag[k]  += m * m;
-			/* _acum_fase[k] no se acumula; usaremos fase de ventana 0 */
+			_pot_ventana[k] = m * m;
 		}
+		arm_add_f32(_acum_mag, _pot_ventana, _acum_mag, SHM_N / 2);
 
 		ventanas_ok++;
 	}
 
-	if (ventanas_ok == 0) return 0;
+	if (ventanas_ok == 0) {
+		printf("[W] ERROR: ninguna ventana valida\r\n");
+		return 0;
+	}
 
 	/* ── Calcular promedio final ── */
 	float inv_k = 1.0f / (float)ventanas_ok;
 	float escala = 1.0f / (float)(SHM_N / 2);   /* normalización de magnitud */
 
+	/* Potencia media por bin (arm_scale_f32: in-place) */
+	arm_scale_f32(_acum_mag, inv_k, _acum_mag, SHM_N / 2);
+
 	for (uint32_t k = 0; k < SHM_N / 2; k++) {
 		/* Raíz del promedio de potencias → magnitud promediada */
-		espectro_out[k].magnitud = sqrtf(_acum_mag[k] * inv_k) * escala;
-		/* PROBLEMA 4: Usar fase de la primera ventana como referencia */
-		espectro_out[k].fase     = _fft_bin_tmp[k].fase;
+		float mag = 0.0f;
+		arm_sqrt_f32(_acum_mag[k], &mag);
+		espectro_out[k].magnitud = mag * escala;
+		/* Fase de la primera ventana como referencia */
+		espectro_out[k].fase     = _acum_fase[k];
 
 		if (freq_bins != NULL) {
 			freq_bins[k] = (float)k * SHM_FS_HZ / (float)SHM_N;
 		}
 	}
+
+	/* Una sola línea por Welch (antes eran 6). El tiempo total incluye
+	 * copia, media, ventana, FFT y acumulación de las K ventanas. */
+	printf("[W] Welch: n=%lu n_min=%lu paso=%lu | %lu ventanas, %lu ms total, "
+			"%.1f ms/ventana (max %lu)\r\n",
+			(unsigned long)n_muestras,
+			(unsigned long)n_min,
+			(unsigned long)paso,
+			(unsigned long)ventanas_ok,
+			(unsigned long)(HAL_GetTick() - t_welch0),
+			(double)ms_total / (double)ventanas_ok,
+			(unsigned long)ms_max);
 
 	return ventanas_ok;
 }
@@ -319,15 +363,13 @@ void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
 	*n_picos = 0;
 	
 	if (N_2 < 8 || !espectro || !picos_out) {
-		printf("  [P] ERROR: parámetros inválidos\r\n");
+		printf("[P] ERROR: parametros invalidos\r\n");
 		return;
 	}
 
-	printf("  [P] Iniciando detección (N_2=%lu, umbral=%.6f)...\r\n", (unsigned long)N_2, umbral);
 	uint32_t tick_start = HAL_GetTick();
 
 	/* ── ETAPA 1: Suavización ── */
-	printf("  [P] Suavizando espectro...\r\n");
 	_SuavizarEspectro(espectro, _espectro_suavizado, N_2, SHM_SMOOTH_WINDOW);
 
 	/* Encontrar magnitud máxima para normalización */
@@ -337,10 +379,8 @@ void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
 			mag_max = _espectro_suavizado[k];
 		}
 	}
-	printf("  [P] mag_max=%.8f\r\n", mag_max);
 
 	/* ── ETAPA 2: Búsqueda de candidatos ── */
-	printf("  [P] Buscando candidatos...\r\n");
 	
 	uint32_t k_max = (uint32_t)(SHM_FREC_MAX_HZ * (float)(2 * N_2) / fs_hz);
 	if (k_max >= N_2 - 1) k_max = N_2 - 2;
@@ -381,14 +421,16 @@ void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
 		 * 1. Supera umbral mínimo
 		 * 2. SNR local aceptable
 		 * 3. Prominencia mínima respecto a máximo global */
-		
-		float freq_hz = (float)k * fs_hz / (float)(2 * N_2);
+
+#if SHM_DEBUG_DETALLE
+		float freq_hz  = (float)k * fs_hz / (float)(2 * N_2);
 		float prom_min = mag_max * SHM_PEAK_PROMINENCE_MIN;
 		printf("  [DBG] k=%lu f=%.2fHz m=%.8f snr=%.2f | umbral=%.8f(OK:%u) snr_limit=%.2f(OK:%u) prom=%.8f(OK:%u)\r\n",
 				(unsigned long)k, freq_hz, m, snr, 
 				umbral, (unsigned int)(m > umbral),
 				SHM_SNR_LOCAL_FACTOR, (unsigned int)(snr > SHM_SNR_LOCAL_FACTOR),
 				prom_min, (unsigned int)(m > prom_min));
+#endif
 		
 		if (m > umbral && 
 		    snr > SHM_SNR_LOCAL_FACTOR &&
@@ -404,18 +446,14 @@ void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
 			}
 		}
 	}
-	printf("  [P] Total candidatos: %lu\r\n", (unsigned long)n_candidatos);
 
 	if (n_candidatos == 0) {
-		printf("  [P] Sin candidatos detectados\r\n");
-		uint32_t elapsed = HAL_GetTick() - tick_start;
-		printf("  [P] Detección completada en %lu ms\r\n", (unsigned long)elapsed);
+		printf("[P] Deteccion: N_2=%lu mag_max=%.8f candidatos=0 picos=0 %lu ms\r\n",
+				(unsigned long)N_2, (double)mag_max,
+				(unsigned long)(HAL_GetTick() - tick_start));
 		return;
 	}
 
-	/* ── ETAPA 4: Filtrado de distancia mínima ── */
-	printf("  [P] Ordenando y filtrando...\r\n");
-	
 	/* Ordenar candidatos por magnitud descendente (Bubble sort seguro) */
 	for (uint32_t i = 0; i < n_candidatos - 1; i++) {
 		for (uint32_t j = 0; j < n_candidatos - i - 1; j++) {
@@ -465,8 +503,11 @@ void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
 	}
 
 	uint32_t elapsed = HAL_GetTick() - tick_start;
-	printf("  [P] Detección completada: %lu picos aceptados en %lu ms\r\n",
-			(unsigned long)*n_picos, (unsigned long)elapsed);
+	printf("[P] Deteccion: N_2=%lu mag_max=%.8f candidatos=%lu picos=%lu %lu ms\r\n",
+			(unsigned long)N_2, (double)mag_max,
+			(unsigned long)n_candidatos,
+			(unsigned long)*n_picos,
+			(unsigned long)elapsed);
 }
 
 /* ══════════════════════════════════════════════════════════
@@ -525,33 +566,23 @@ float SHM_CalcularDamageIndex(const SHM_LineaBase *lb,
 	for (uint32_t r = 0; r < lb->n_picos; r++)
 	{
 		float f_ref = lb->picos[r].frecuencia_hz;
-		float m_ref = lb->picos[r].magnitud;
 
 		/* Buscar el pico actual más cercano a f_ref */
 		float dist_min = 1e10f;
 		float f_cercano = f_ref;
-		float m_cercano = 0.0f;
 
 		for (uint32_t a = 0; a < n_picos; a++) {
 			float dist = fabsf(picos[a].frecuencia_hz - f_ref);
 			if (dist < dist_min) {
 				dist_min   = dist;
 				f_cercano  = picos[a].frecuencia_hz;
-				m_cercano  = picos[a].magnitud;
 			}
 		}
 
-		/* DI de frecuencia */
-		float di_freq = fabsf(f_cercano - f_ref) / f_ref;
-
-		/* DI de magnitud (cambio relativo de amplitud) */
-		float di_mag = 0.0f;
-		if (m_ref > 1e-6f) {
-			di_mag = fabsf(m_cercano - m_ref) / m_ref;
-		}
-
-		/* DI combinado: máximo entre ambos */
-		float di_modo = (di_freq > di_mag) ? di_freq : di_mag;
+		/* DI del modo: solo desplazamiento de frecuencia.
+		 * La magnitud NO entra en el DI (ver docs/dsp-pipeline.md §7):
+		 * el DI mide cambios de rigidez/masa, no de amplitud de excitación. */
+		float di_modo = fabsf(f_cercano - f_ref) / f_ref;
 
 		/* Actualizar el máximo global */
 		if (di_modo > di_global) {
@@ -566,37 +597,35 @@ float SHM_CalcularDamageIndex(const SHM_LineaBase *lb,
  *  6. PIPELINE COMPLETO
  * ══════════════════════════════════════════════════════════ */
 
+/* Umbral efectivo: arranca en el valor calibrado de shm.h y se puede cambiar
+ * en caliente (CMD:UMBRAL) para poder calibrar en reposo, donde el fondo
+ * (1e-4–1e-3 g) queda por debajo de los 0.002 g de fábrica. */
+float shm_umbral_pico = SHM_UMBRAL_PICO;
+
+float SHM_SetUmbral(float g)
+{
+	if (g < SHM_UMBRAL_MIN) g = SHM_UMBRAL_MIN;
+	if (g > SHM_UMBRAL_MAX) g = SHM_UMBRAL_MAX;
+	shm_umbral_pico = g;
+	return shm_umbral_pico;
+}
+
 int SHM_Procesar(float *señal_larga, uint32_t n_muestras,
 		const SHM_LineaBase *lb, SHM_Resultado *resultado)
 {
-	uint32_t t0, t1;
-
-	/* ── Paso 1: Welch ── */
-	t0 = HAL_GetTick();
-	printf("  [W] Iniciando Welch...\r\n");
-
+	/* ── Paso 1: Welch (SHM_Welch imprime su propia linea [W]) ── */
 	uint32_t ventanas = SHM_Welch(señal_larga, n_muestras,
 			shm_espectro_publico, NULL);
-	t1 = HAL_GetTick();
-	printf("  [W] Welch termino: %lu ventanas en %lu ms\r\n",
-			(unsigned long)ventanas, (unsigned long)(t1 - t0));
 
 	if (ventanas == 0) {
-		printf("  [W] ERROR: ventanas=0\r\n");
+		printf("[W] ERROR: ventanas=0\r\n");
 		return -1;
 	}
 
-	/* ── Paso 2: Detectar picos ── */
-	t0 = HAL_GetTick();
-	printf("  [P] Detectando picos...\r\n");
-
+	/* ── Paso 2: Detectar picos (SHM_DetectarPicos imprime su [P]) ── */
 	SHM_DetectarPicos(shm_espectro_publico, SHM_N / 2, SHM_FS_HZ,
-			SHM_UMBRAL_PICO,
+			shm_umbral_pico,
 			resultado->picos, &resultado->n_picos);
-
-	t1 = HAL_GetTick();
-	printf("  [P] Picos: %lu encontrados en %lu ms\r\n",
-			(unsigned long)resultado->n_picos, (unsigned long)(t1 - t0));
 
 	/* ── Paso 3: Damage Index ── */
 	resultado->damage_index = SHM_CalcularDamageIndex(lb, resultado->picos, resultado->n_picos);

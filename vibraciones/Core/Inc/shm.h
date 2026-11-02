@@ -18,9 +18,15 @@
  *    3. Detección de picos modales
  *    4. Línea base y Damage Index
  *
- *  Dependencia: fft.h / fft.c (debe estar en el proyecto)
+ *  Dependencia: fft_analysis (envoltorio de CMSIS-DSP arm_rfft_fast_f32)
  * ========================================================= */
 
+/*
+ * OJO: FFT_Calcular()/FFT_CalcularEspectro() son in-place (la RFFT de ARM
+ * reordena y transforma el buffer de entrada). SHM_Welch() copia cada
+ * ventana en _ventana_work antes de llamarlas, pero nadie debe pasarles
+ * directamente el buffer de captura si necesita conservar las muestras.
+ */
 #include "fft_analysis.h"
 #include <stdint.h>
 
@@ -53,8 +59,19 @@
 
 /* Umbral mínimo de magnitud para considerar un pico válido.
  * CALIBRADO a partir del espectro observado: ruido ~0.003 g → umbral 0.002f
- * Ajustado para detectar picos de golpes débiles sin aceptar ruido puro. */
+ * Ajustado para detectar picos de golpes débiles sin aceptar ruido puro.
+ * Es solo el valor de ARRANQUE: el umbral efectivo vive en la variable
+ * shm_umbral_pico y se cambia en caliente con CMD:UMBRAL <g>. */
 #define SHM_UMBRAL_PICO    0.002f
+
+/* Límites del umbral efectivo que acepta SHM_SetUmbral(). */
+#define SHM_UMBRAL_MIN     1e-6f
+#define SHM_UMBRAL_MAX     0.1f
+
+/* Umbral efectivo de detección de picos (g), modificable en ejecución.
+ * En reposo el fondo está en 1e-4–1e-3 g, así que 0.002 g solo deja pasar
+ * golpes; para calibrar sin excitar la estructura hay que bajarlo. */
+extern float shm_umbral_pico;
 
 /* Máxima frecuencia de interés para detección de picos modales (en Hz).
  * Para edificios típicos (frecuencias 0.5–20 Hz), 20 Hz es apropiado.
@@ -178,6 +195,17 @@ uint32_t SHM_LongitudBufferWelch(void);
 void SHM_DetectarPicos(const FFT_Bin *espectro, uint32_t N_2,
                        float fs_hz, float umbral,
                        SHM_Pico *picos_out, uint32_t *n_picos);
+
+/**
+ * @brief  Fija el umbral efectivo de detección de picos.
+ *
+ *   SHM_Procesar() usa shm_umbral_pico en lugar de la macro, así que el
+ *   cambio se aplica en el siguiente ciclo sin recompilar ni reiniciar.
+ *
+ * @param  g  Umbral en g; se satura a [SHM_UMBRAL_MIN, SHM_UMBRAL_MAX].
+ * @return    Umbral realmente aplicado.
+ */
+float SHM_SetUmbral(float g);
 
 /**
  * @brief  Graba la línea base (estado sano del edificio).

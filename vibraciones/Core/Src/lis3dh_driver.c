@@ -21,8 +21,12 @@ uint8_t LIS3DSH_Init(I2C_HandleTypeDef *hi2c) {
     uint8_t who = ReadReg(hi2c, LIS3DSH_WHO_AM_I);
     if (who != 0x3F) return 0;
 
-    // CTRL_REG4: 100Hz ODR, BDU activado, ejes X Y Z habilitados
-    WriteReg(hi2c, LIS3DSH_CTRL_REG4, 0x6F);
+    // CTRL_REG4: ODR 400 Hz, BDU activado, ejes X Y Z habilitados
+    // 0x7F = 0b0111_1111 -> ODR=400 Hz (antes 0x6F -> 100 Hz).
+    // El lazo muestrea a 100 Hz; con el sensor también a 100 Hz los dos
+    // relojes se batían y cada tanto se leía dos veces la misma muestra.
+    // A 400 Hz cada sondeo (10 ms) recibe una muestra nueva.
+    WriteReg(hi2c, LIS3DSH_CTRL_REG4, 0x7F);
 
     // CTRL_REG5: ±2g, ancho de banda 800Hz
     WriteReg(hi2c, LIS3DSH_CTRL_REG5, 0x00);

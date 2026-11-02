@@ -1,5 +1,5 @@
 /*
- * display_manager.c
+ * display_manager_enhanced.c
  *
  *  Gestor de pantalla ST7735 (0.96" 80x160)
  *  Encapsula toda la lógica de visualización

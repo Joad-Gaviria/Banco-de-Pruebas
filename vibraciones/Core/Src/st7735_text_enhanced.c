@@ -209,21 +209,6 @@ static const uint8_t font5x7[][5] = {
 };
 
 /* ╔════════════════════════════════════════════════════════════════╗
-   ║  FUENTE SUPERÍNDICE: 3x4 píxeles para ², etc                  ║
-   ║  Solo para dígitos 0-9 y símbolos especiales                   ║
-   ╚════════════════════════════════════════════════════════════════╝ */
-static const uint8_t font_superscript[][2] = {
-    /* Espacio */
-    {0x00, 0x00},
-    /* 0 superíndice */
-    {0x06, 0x09, 0x09, 0x06},
-    /* 1 superíndice */
-    {0x02, 0x0E, 0x02, 0x02},
-    /* 2 superíndice */
-    {0x06, 0x09, 0x02, 0x0F},
-};
-
-/* ╔════════════════════════════════════════════════════════════════╗
    ║  FUENTE ESPECIAL: ² (Superíndice 2)                            ║
    ║  Bitmap personalizado 3x4 píxeles                              ║
    ╚════════════════════════════════════════════════════════════════╝ */

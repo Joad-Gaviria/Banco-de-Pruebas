@@ -27,6 +27,7 @@
 #include "shm.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "display_manager.h"
 #include "st7735_text_enhanced.h"
 #include <math.h>
@@ -65,6 +66,12 @@ UART_HandleTypeDef huart1;
 
 // Variable para indicar qué sensor está activo: 1=MPU6050, 0=LIS3DSH
 static uint8_t sensor_activo = 0;  /* 1 = MPU6050, 0 = LIS3DSH */
+
+// Sensor realmente detectado al arrancar, solo para el banner [BOOT].
+// Distingue "LIS3DSH como respaldo" de "ningún sensor encontrado", cosa que
+// sensor_activo no puede hacer porque en ambos casos vale 0.
+// 0 = ninguno, 1 = MPU6050, 2 = LIS3DSH
+static uint8_t sensor_id = 0;
 
 extern USBD_HandleTypeDef hUsbDeviceHS;
 
@@ -110,6 +117,33 @@ static uint8_t post_evento = 0;
 #define CALIB_VOTOS_MIN        3       /* mínimo de votos para aceptar pico*/
 #define CALIB_TOLERANCIA_HZ    0.4f    /* ±2 bins a 0.195 Hz/bin           */
 
+/* ── Estado de calibración ──
+ * A nivel de fichero (no static dentro del lazo) para que CMD:CALIB pueda
+ * reiniciarlo sin reiniciar el microcontrolador. */
+static uint32_t  mediciones_calib = 0;
+static uint32_t  reinicios_calib  = 0;
+static SHM_Pico  calib_picos_hist[CALIB_MEDICIONES_MAX][SHM_MAX_PICOS];
+static uint32_t  calib_n_hist[CALIB_MEDICIONES_MAX];
+
+/* ── Filtro pasa-altos (estado entre muestras) ── */
+static float hp_prev_in  = -1.0f;
+static float hp_prev_out = 0.0f;
+
+/* ── Identificación de ciclos y decimación de RAW ── */
+#define RAW_DECIMACION_DEFECTO  10U    /* 1 de cada 10 muestras -> 10 Hz */
+static uint32_t ciclo_id       = 0;
+static uint32_t raw_decimacion = RAW_DECIMACION_DEFECTO;
+static uint32_t raw_contador   = 0;
+
+/* ── Pantalla ST7735 ──
+ * DisplayManager_UpdateSensorData() se refresca como mucho cada 500 ms
+ * (DISPLAY_UPDATE_INTERVAL_MS), pero cada refresco bloquea el lazo ~100 ms.
+ * Con muestreo a 10 ms eso bajaba la fs real a ~84 Hz y "estiraba" todas las
+ * frecuencias del espectro un 18 %.
+ * CMD:PANTALLA 0 la deja desactivada durante las capturas; la inicialización
+ * (DisplayManager_Init) se hace igual en el arranque. */
+static uint8_t pantalla_activa = 1;
+
 
 /* USER CODE END PV */
 
@@ -123,23 +157,65 @@ static void MX_I2C2_Init(void);
 static void MX_SPI4_Init(void);
 static void MX_TIM1_Init(void);
 /* USER CODE BEGIN PFP */
+/* Comandos por USB CDC (implementado en usbd_cdc_if.c) */
+extern int CDC_LeerComando(char *dst, uint16_t max);
+
+static void Calibracion_Reiniciar(void);
+static void USB_ProcesarComando(const char *cmd);
+static void ImprimirBoot(void);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 
+/*
+ * Tiempo máximo (ms) que _write espera al USB antes de descartar una línea.
+ * Con el CDC HS un paquete pequeño sale en ~1 microframe, así que en la
+ * práctica nunca se agota; solo protege si el host deja de leer.
+ */
+#define CDC_TX_TIMEOUT_MS   2U
 
 int _write(int file, char *ptr, int len)
 {
-	if(hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED)
+	(void)file;
+
+	if (len <= 0)
+	{
+		return 0;
+	}
+
+	if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED)
 	{
 		return len;
 	}
 
-	if(CDC_Transmit_HS((uint8_t*)ptr, len) == USBD_OK)
+	USBD_CDC_HandleTypeDef *hcdc =
+			(USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
+	uint32_t t0 = HAL_GetTick();
+
+	/* 1) Encolar el paquete esperando a que el endpoint IN esté libre.
+	 *    Antes se descartaba la línea si CDC_Transmit_HS devolvía USBD_BUSY. */
+	while (CDC_Transmit_HS((uint8_t*)ptr, len) != USBD_OK)
 	{
-		return len;
+		if ((HAL_GetTick() - t0) >= CDC_TX_TIMEOUT_MS)
+		{
+			return len;   /* host mudo: se descarta para no bloquear */
+		}
+	}
+
+	/* 2) Esperar a que el paquete salga de verdad.
+	 *    Al volver, newlib reutiliza el mismo buffer de stdio: si el USB
+	 *    todavía lo está leyendo se corrompen o duplican las líneas. */
+	if (hcdc != NULL)
+	{
+		while (hcdc->TxState != 0)
+		{
+			if ((HAL_GetTick() - t0) >= CDC_TX_TIMEOUT_MS)
+			{
+				break;
+			}
+		}
 	}
 
 	return len;
@@ -186,7 +262,7 @@ int main(void)
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
 
-	HAL_Delay(2000); //Tiempo para alcanzar a incializar
+	HAL_Delay(8000); //Tiempo para alcanzar a incializar
 
 
 	printf("--- Sismografo Popayan: MPU6050/LIS3DSH ---\r\n");
@@ -195,14 +271,17 @@ int main(void)
 	if (MPU6050_Init(&hi2c2)) {
 		printf("Sensor MPU6050 OK (WHO_AM_I: 0x68) - ACTIVO\r\n");
 		sensor_activo = 1;  /* MPU6050 es el principal */
+		sensor_id     = 1;
 	} else {
 		printf("MPU6050 no encontrado, usando LIS3DSH como respaldo...\r\n");
 		if (LIS3DSH_Init(&hi2c1)) {
 			printf("Sensor LIS3DSH OK (WHO_AM_I: 0x3F) - ACTIVO\r\n");
 			sensor_activo = 0;  /* LIS3DSH como respaldo */
+			sensor_id     = 2;
 		} else {
 			printf("ERROR: Ningún sensor encontrado\r\n");
 			sensor_activo = 0;  /* Por defecto LIS3DSH */
+			sensor_id     = 0;
 		}
 	}
 	/* Inicializar línea base como inválida */
@@ -212,15 +291,14 @@ int main(void)
 	/* Inicializar pantalla ST7735 */
 	DisplayManager_Init();
 
-
+	/* Identificación del firmware y configuración del pipeline */
+	ImprimirBoot();
 
 	printf("Iniciando calibracion (edificio en reposo)...\r\n");
 	tick_ultimo = HAL_GetTick();
 
-	/* Inicialización del filtro HP: usar -1.0f como centinela de "sin inicializar"
-	 * Esto permite detectar la primera muestra y evitar transitorio de paso 0 → 1g */
-	static float hp_prev_in  = -1.0f;
-	static float hp_prev_out = 0.0f;
+	/* Inicialización del filtro HP: -1.0f es el centinela de "sin inicializar"
+	 * (el estado vive a nivel de fichero para poder reiniciarlo por comando) */
 	// α = fc / (fc + fs) con fc=0.5Hz, fs=100Hz → α ≈ 0.995
 #define HP_ALPHA 0.9950f
 
@@ -232,6 +310,21 @@ int main(void)
 	{
 
 		/* ════════════════════════════════════════════════════════════════════
+		 *  PASO 0 — Comandos por USB (no bloqueantes)
+		 *  CMD:CALIB  reinicia calibración y línea base
+		 *  CMD:RESET  reinicia el microcontrolador
+		 *  CMD:RAW n  cambia la decimación de RAW (1 de cada n muestras)
+		 *  CMD:ESTADO imprime el estado actual
+		 * ════════════════════════════════════════════════════════════════════ */
+		{
+			char cmd[64];
+			if (CDC_LeerComando(cmd, (uint16_t)sizeof(cmd)))
+			{
+				USB_ProcesarComando(cmd);
+			}
+		}
+
+		/* ════════════════════════════════════════════════════════════════════
 		 *  PASO 1 — Muestreo con temporización precisa (cada 10 ms = 100 Hz)
 		 * ════════════════════════════════════════════════════════════════════ */
 
@@ -239,7 +332,20 @@ int main(void)
 
 		if ((tick_ahora - tick_ultimo) >= INTERVALO_MUESTREO_MS)
 		{
-			tick_ultimo = tick_ahora;
+			/* Rejilla de muestreo exacta: se avanza de 10 en 10 ms en lugar de
+			 * saltar al instante actual, para que el jitter del lazo no
+			 * desplace las muestras (afecta a la resolución de la FFT).
+			 * Si el retraso supera 5 intervalos (p. ej. un refresco de pantalla
+			 * o un bloque de printf), se resincroniza: es preferible perder un
+			 * tramo a rellenarlo con muestras tomadas en ráfaga. */
+			if ((tick_ahora - tick_ultimo) > (5U * INTERVALO_MUESTREO_MS))
+			{
+				tick_ultimo = tick_ahora;
+			}
+			else
+			{
+				tick_ultimo += INTERVALO_MUESTREO_MS;
+			}
 
 			/* Leer acelerómetro del sensor activo */
 			if (sensor_activo == 1) {
@@ -256,13 +362,18 @@ int main(void)
 				LIS3DSH_ReadAccel(&hi2c1, &sismo_data);
 			}
 
-			DisplaySensorData_t display_data = {
-					.ax_g = sismo_data.ax_g,
-					.ay_g = sismo_data.ay_g,
-					.az_g = sismo_data.az_g,
-					.sensor_type = sensor_activo
-			};
-			DisplayManager_UpdateSensorData(&display_data);
+			/* Refresco de la pantalla (bloquea ~100 ms cada 500 ms). Con
+			 * CMD:PANTALLA 0 se omite para no perder muestras. */
+			if (pantalla_activa)
+			{
+				DisplaySensorData_t display_data = {
+						.ax_g = sismo_data.ax_g,
+						.ay_g = sismo_data.ay_g,
+						.az_g = sismo_data.az_g,
+						.sensor_type = sensor_activo
+				};
+				DisplayManager_UpdateSensorData(&display_data);
+			}
 
 			/* Magnitud escalar del vector 3D */
 			float muestra_raw = sqrtf(
@@ -290,13 +401,13 @@ int main(void)
 			}
 
 			/* ── Warm-up: descarta las primeras 500 muestras ──
-			 * El filtro HP necesita ~500 muestras (5 s) para estabilizarse.
+			 * El filtro HP necesita ~1000 muestras (10 s) para estabilizarse.
 			 * Hasta que no pase ese tiempo, los valores tienen un transitorio
 			 * DC que contaminaría el primer espectro de calibración.          */
 			if (!warmup_ok)
 			{
 				warmup_cnt++;
-				if (warmup_cnt >= WARMUP_MUESTRAS)   /* WARMUP_MUESTRAS = 500 */
+				if (warmup_cnt >= WARMUP_MUESTRAS)   /* WARMUP_MUESTRAS = 1000 */
 				{
 					warmup_ok = 1;
 					printf("[HP] Filtro en regimen. Iniciando captura.\r\n");
@@ -309,12 +420,16 @@ int main(void)
 				buffer_muestras[idx_muestra] = muestra_hp;
 				idx_muestra++;
 
-				/* Feedback serie: permite ver el sensor activo mientras
-				 * se llena el buffer (23 s a 100 Hz)                         */
-				printf("RAW,%.4f,%.4f,%.4f\r\n",
-						sismo_data.ax_g,
-						sismo_data.ay_g,
-						sismo_data.az_g);
+				/* Feedback serie decimado (1 de cada raw_decimacion muestras).
+				 * A 100 Hz el RAW no aporta al análisis modal y satura el CDC. */
+				if (++raw_contador >= raw_decimacion)
+				{
+					raw_contador = 0;
+					printf("RAW,%.4f,%.4f,%.4f\r\n",
+							sismo_data.ax_g,
+							sismo_data.ay_g,
+							sismo_data.az_g);
+				}
 			}
 		}
 
@@ -343,8 +458,16 @@ int main(void)
 			printf("T2: SHM_Procesar termino en %lu ms\r\n",
 					(unsigned long)(t_fin - t_ini));
 
-			/* ── Imprimir espectro 0–20 Hz por UART ── */
+			ciclo_id++;
+
+			/* ── Imprimir espectro 0–20 Hz ──
+			 * ESPECTRO_META y ESPECTRO_FIN son aditivos: la interfaz actual
+			 * los ignora (no son pares f,m) pero permiten verificar que el
+			 * bloque llegó completo (n = 102 bins para 0–20 Hz). */
+			printf("ESPECTRO_META,%lu,%d,%.0f\r\n",
+					(unsigned long)ciclo_id, SHM_N, SHM_FS_HZ);
 			printf("ESPECTRO_START\r\n");
+			uint32_t bins_enviados = 0;
 			for (uint32_t k = 0; k < SHM_N / 2; k++)
 			{
 				float freq = (float)k * SHM_FS_HZ / (float)SHM_N;
@@ -353,9 +476,13 @@ int main(void)
 					printf("%.3f,%.6f\r\n",
 							freq,
 							shm_espectro_publico[k].magnitud);
+					bins_enviados++;
 				}
 			}
 			printf("ESPECTRO_END\r\n");
+			printf("ESPECTRO_FIN,%lu,%lu\r\n",
+					(unsigned long)ciclo_id,
+					(unsigned long)bins_enviados);
 
 			/* ── Imprimir picos detectados ── */
 			printf("PICOS:%lu\r\n", (unsigned long)res_test.n_picos);
@@ -382,10 +509,8 @@ int main(void)
 			 * ════════════════════════════════════════════════════════════════ */
 			if (!calibrado)
 			{
-				/* Variables estáticas: sobreviven entre iteraciones del while */
-				static uint32_t mediciones_calib = 0;
-				static SHM_Pico calib_picos_hist[CALIB_MEDICIONES_MAX][SHM_MAX_PICOS];
-				static uint32_t calib_n_hist[CALIB_MEDICIONES_MAX];
+				/* El historial de calibración vive a nivel de fichero
+				 * (ver USER CODE BEGIN PV) para poder reiniciarlo por comando. */
 
 				/* Si no hay picos, no cuenta como medición válida */
 				if (res_test.n_picos == 0)
@@ -406,7 +531,10 @@ int main(void)
 						(unsigned long)mediciones_calib, CALIB_MEDICIONES_MAX);
 
 				/* Mostrar progreso de calibración en pantalla */
-				DisplayManager_ShowCalibration(mediciones_calib, CALIB_MEDICIONES_MAX);
+				if (pantalla_activa)
+				{
+					DisplayManager_ShowCalibration(mediciones_calib, CALIB_MEDICIONES_MAX);
+				}
 				/* ── ¿Ya tenemos las N mediciones necesarias? ── */
 				if (mediciones_calib < CALIB_MEDICIONES_MAX)
 				{
@@ -479,7 +607,6 @@ int main(void)
 				/* ── ¿Hay picos consistentes para grabar la LB? ── */
 				if (n_consistentes == 0)
 				{
-					static uint32_t reinicios_calib = 0;
 					reinicios_calib++;
 					printf("[CALIB] Sin picos consistentes. Reinicio %lu. Reiniciando...\r\n",
 							(unsigned long)reinicios_calib);
@@ -546,7 +673,8 @@ int main(void)
 						} else {
 							/* PROBLEMA 5: Ni siquiera con umbral 2 hay picos. NO calibrar con basura. */
 							printf("[CALIB] WARNING: edificio sin modos estables detectables.\r\n");
-							printf("[CALIB] Revisar umbral SHM_UMBRAL_PICO y nivel de ruido.\r\n");
+							printf("[CALIB] Revisar umbral efectivo (%.6f g, CMD:UMBRAL) y ruido.\r\n",
+									(double)shm_umbral_pico);
 							reinicios_calib = 0;  /* Reset counter, volver a intentar */
 							mediciones_calib = 0;
 							continue;
@@ -578,7 +706,7 @@ int main(void)
 
 			/* ── Invalidar el primer ciclo posterior a una ALERTA ──────────
 			 * Problema observado: cuando termina una excitación, el buffer
-			 * Welch de 2304 muestras (23 s) todavía contiene energía del
+			 * Welch de 1280 muestras (12.8 s) todavía contiene energía del
 			 * evento. Esto produce un DI de ~54 en el ciclo siguiente aunque
 			 * la estructura esté en reposo (falsa alarma).
 			 *
@@ -604,9 +732,10 @@ int main(void)
 			post_evento = (res_test.estado == SHM_ESTADO_ALERTA) ? 1 : 0;
 
 			/* ── Imprimir DI y estado ── */
-			printf("DI:%.5f Estado:%d\r\n",
+			printf("DI:%.5f Estado:%d Ciclo:%lu\r\n",
 					res_test.damage_index,
-					res_test.estado);
+					res_test.estado,
+					(unsigned long)ciclo_id);
 
 			/* Mensaje de diagnóstico legible */
 			switch (res_test.estado)
@@ -987,6 +1116,203 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+/**
+ * @brief Nombre del sensor detectado al arrancar, para el banner [BOOT].
+ *
+ * Se basa en sensor_id (no en sensor_activo) para no confundir el respaldo
+ * LIS3DSH con el caso en que no se encontró ningún sensor.
+ */
+static const char *NombreSensor(void)
+{
+	switch (sensor_id)
+	{
+		case 1:  return "MPU6050";
+		case 2:  return "LIS3DSH";
+		default: return "NINGUNO";
+	}
+}
+
+/**
+ * @brief Imprime identificación y configuración del pipeline.
+ *        Cada log de captura queda autodescriptivo.
+ *        Se repite al recibir CMD:CALIB para que el log de una medición
+ *        limpia indique también qué sensor está midiendo.
+ */
+static void ImprimirBoot(void)
+{
+	printf("[BOOT] fw=MONUMENTA_SPECTRA build=%s %s\r\n", __DATE__, __TIME__);
+	printf("[BOOT] sensor=%s N=%d fs=%.0f K=%d ovl=%d fmax=%.0f "
+			"umbral=%.6f raw=1/%lu pantalla=%u\r\n",
+			NombreSensor(),
+			SHM_N,
+			(double)SHM_FS_HZ,
+			SHM_WELCH_VENTANAS,
+			SHM_SOLAPAMIENTO,
+			(double)SHM_FREC_MAX_HZ,
+			(double)shm_umbral_pico,
+			(unsigned long)raw_decimacion,
+			(unsigned int)pantalla_activa);
+}
+
+/**
+ * @brief Devuelve la calibración y la línea base al estado de arranque.
+ *
+ * No reinicia el microcontrolador: evita que Windows reenumere el COM y
+ * permite encadenar mediciones limpias desde el mismo puerto.
+ */
+static void Calibracion_Reiniciar(void)
+{
+	calibrado        = 0;
+	linea_base.valida = 0;
+	linea_base.n_picos = 0;
+
+	mediciones_calib = 0;
+	reinicios_calib  = 0;
+	for (uint32_t m = 0; m < CALIB_MEDICIONES_MAX; m++) {
+		calib_n_hist[m] = 0;
+	}
+
+	idx_muestra = 0;
+	raw_contador = 0;
+
+	/* El warm-up y el filtro HP deben repetirse: el buffer anterior
+	 * contenía la excitación previa y contaminaría el primer espectro. */
+	warmup_ok  = 0;
+	warmup_cnt = 0;
+	hp_prev_in  = -1.0f;
+	hp_prev_out = 0.0f;
+	memset(buffer_muestras, 0, sizeof(buffer_muestras));
+	post_evento = 0;
+}
+
+/**
+ * @brief Procesa un comando recibido por USB CDC (terminado en '\n').
+ */
+static void USB_ProcesarComando(const char *cmd)
+{
+	if (strncmp(cmd, "CMD:CALIB", 9) == 0)
+	{
+		Calibracion_Reiniciar();
+		printf("[CMD] CALIB: calibracion y linea base reiniciadas\r\n");
+		printf("[CMD] Se repetiran %d mediciones tras el warm-up\r\n",
+				CALIB_MEDICIONES_MAX);
+		/* Repetir la cabecera de configuración: una captura iniciada a mitad
+		 * de sesión queda así autodescriptiva (sensor, fs, umbral, RAW). */
+		ImprimirBoot();
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:RESET", 9) == 0)
+	{
+		printf("[CMD] RESET: reiniciando microcontrolador...\r\n");
+		fflush(stdout);
+		HAL_Delay(50);
+		NVIC_SystemReset();
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:RAW", 7) == 0)
+	{
+		const char *valor = cmd + 7;
+		while (*valor == ' ' || *valor == '=') valor++;
+
+		unsigned long n = strtoul(valor, NULL, 10);
+		if (n < 1)   n = 1;
+		if (n > 100) n = 100;
+
+		raw_decimacion = (uint32_t)n;
+		raw_contador = 0;
+		printf("[CMD] RAW: 1 de cada %lu muestras (%.1f Hz)\r\n",
+				(unsigned long)raw_decimacion,
+				100.0 / (double)raw_decimacion);
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:ESTADO", 10) == 0)
+	{
+		printf("[ESTADO] calibrado=%u picos_lb=%lu mediciones=%lu "
+				"ciclo=%lu raw=1/%lu umbral=%.6f pantalla=%u\r\n",
+				(unsigned int)calibrado,
+				(unsigned long)linea_base.n_picos,
+				(unsigned long)mediciones_calib,
+				(unsigned long)ciclo_id,
+				(unsigned long)raw_decimacion,
+				(double)shm_umbral_pico,
+				(unsigned int)pantalla_activa);
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:UMBRAL", 10) == 0)
+	{
+		const char *valor = cmd + 10;
+		while (*valor == ' ' || *valor == '=') valor++;
+
+		float umbral;
+		if (*valor == '\0')
+		{
+			printf("[CMD] UMBRAL actual=%.6f g (usa CMD:UMBRAL <g> o DEF)\r\n",
+					(double)shm_umbral_pico);
+			return;
+		}
+
+		if (valor[0] == 'd' || valor[0] == 'D' ||
+		    valor[0] == 'r' || valor[0] == 'R')
+		{
+			/* "DEF"/"RESET" sin número: volver al valor de shm.h */
+			umbral = SHM_UMBRAL_PICO;
+		}
+		else
+		{
+			umbral = (float)strtod(valor, NULL);
+		}
+
+		umbral = SHM_SetUmbral(umbral);
+		printf("[CMD] UMBRAL: %.6f g (rango %.0e..%.0e)\r\n",
+				(double)umbral, (double)SHM_UMBRAL_MIN, (double)SHM_UMBRAL_MAX);
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:PANTALLA", 12) == 0)
+	{
+		const char *valor = cmd + 12;
+		while (*valor == ' ' || *valor == '=') valor++;
+
+		if (*valor == '\0')
+		{
+			printf("[CMD] PANTALLA actual=%u (usa CMD:PANTALLA 0|1)\r\n",
+					(unsigned int)pantalla_activa);
+			return;
+		}
+
+		/* Acepta 0/1 y también off/on (sin distinguir mayúsculas). */
+		if (valor[0] == '0' ||
+		    ((valor[0] == 'o' || valor[0] == 'O') &&
+		     (valor[1] == 'f' || valor[1] == 'F')))
+		{
+			pantalla_activa = 0;
+		}
+		else
+		{
+			pantalla_activa = 1;
+		}
+
+		printf("[CMD] PANTALLA: %s\r\n", pantalla_activa
+				? "activada (cuesta ~100 ms cada 500 ms y baja la fs real)"
+				: "desactivada (muestreo a la fs nominal)");
+		return;
+	}
+
+	if (strncmp(cmd, "CMD:AYUDA", 9) == 0)
+	{
+		printf("[CMD] Comandos: CMD:CALIB | CMD:RESET | CMD:RAW <n> | "
+				"CMD:UMBRAL <g|DEF> | CMD:PANTALLA <0|1> | "
+				"CMD:ESTADO | CMD:AYUDA\r\n");
+		return;
+	}
+
+	printf("[CMD] Desconocido: %s (prueba CMD:AYUDA)\r\n", cmd);
+}
 
 /* USER CODE END 4 */
 
