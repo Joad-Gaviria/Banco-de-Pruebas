@@ -1,8 +1,9 @@
 # Banco_Pruebas
 
-Firmware de adquisición triaxial sobre STM32H723VGT6. La rama de trabajo del banco es independiente de la rama copiada de Monumenta Spectra.
+Proyecto de Atlas X para adquirir aceleración triaxial por STM32 y visualizarla en Python.
 
-- La adquisición y selección del sensor viven en Core/Src/main.c. El MPU6050 usa I2C2 y el LIS3DSH usa I2C1.
-- El formato activo y el método de captura están en [Adquisición USB](docs/adquisicion-usb.md). Interfaz/ y los documentos anteriores conservan el cliente y el protocolo de Monumenta Spectra como referencia.
-- Banco_Pruebas.ioc es la configuración de CubeMX. Conserva el código propio de los archivos generados dentro de los bloques USER CODE. No edites a mano la biblioteca HAL de Drivers/ ni la pila USB de Middlewares/ST/.
-- Compila con STM32CubeIDE 1.16.1 o con tools/build-headless.ps1. La carpeta Debug/ y las rutas de toolchain locales se generan fuera de Git.
+- El firmware y la selección de sensor están en Core/Src/main.c. El LIS3DSH usa I2C1 y el MPU6050 usa I2C2.
+- La interfaz de escritorio vive en Interfaz/Interfaz.py. Los recursos gráficos están en Interfaz/Logo y proceden de LASC 2027 / Marketing / Logo Nuevo.
+- Consulta [Adquisición USB](docs/adquisicion-usb.md) antes de modificar el contrato entre firmware e interfaz. Actualiza el consumidor y esa documentación junto con cualquier cambio al protocolo.
+- Banco_Pruebas.ioc es la configuración de CubeMX. En los archivos generados deja el código propio dentro de los bloques USER CODE. Drivers/ y Middlewares/ST/ son dependencias generadas.
+- Compila el firmware con STM32CubeIDE o con tools/build-headless.ps1. La interfaz se ejecuta con Python y las dependencias de requirements.txt.

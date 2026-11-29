@@ -24,6 +24,8 @@
 /* USER CODE BEGIN Includes */
 #include "lis3dh_driver.h"
 #include "mpu6050_driver.h"
+#include "reloj_medicion.h"
+#include "registro_sd.h"
 #include "usbd_cdc_if.h"
 #include <stdio.h>
 #include <string.h>
@@ -42,6 +44,21 @@ typedef enum
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define PERIODO_MUESTREO_MS 10U
+#define CAPACIDAD_MUESTRAS 512U
+#define CAPACIDAD_USB 256U
+
+typedef struct
+{
+  float ejes[3];
+  uint32_t secuencia, tick, utc_s;
+  uint16_t utc_ms;
+} Muestra;
+
+typedef struct
+{
+  uint8_t longitud;
+  char linea[96];
+} TramaUSB;
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -53,11 +70,22 @@ typedef enum
 
 I2C_HandleTypeDef hi2c1;
 I2C_HandleTypeDef hi2c2;
+RTC_HandleTypeDef hrtc;
+SD_HandleTypeDef hsd1;
 
 /* USER CODE BEGIN PV */
 extern USBD_HandleTypeDef hUsbDeviceHS;
 
 static Sensor sensor_activo;
+static volatile bool midiendo;
+static volatile uint32_t ultimo_tick, producidas, extraidas;
+static uint32_t secuencia;
+static Muestra muestras[CAPACIDAD_MUESTRAS];
+
+static TramaUSB tramas[CAPACIDAD_USB];
+static uint8_t primera_usb, siguiente_usb;
+static bool boot_pendiente = true, sd_pendiente = true;
+static bool cerrando, anunciando_cierre;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -66,10 +94,16 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_I2C1_Init(void);
 static void MX_I2C2_Init(void);
+static void MX_RTC_Init(void);
 /* USER CODE BEGIN PFP */
 static const char *NombreSensor(void);
 static uint8_t LeerAceleracion(float ejes[3]);
 static uint8_t EnviarEstado(void);
+static bool ExtraerMuestra(Muestra *muestra);
+static void ProcesarMuestra(const Muestra *muestra);
+static void AtenderUSB(void);
+static void AtenderComando(void);
+static uint8_t EnviarEstadoSD(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -111,6 +145,7 @@ int main(void)
   MX_GPIO_Init();
   MX_I2C1_Init();
   MX_I2C2_Init();
+  MX_RTC_Init();
   MX_USB_DEVICE_Init();
   /* USER CODE BEGIN 2 */
   if (MPU6050_Init(&hi2c2))
@@ -122,8 +157,7 @@ int main(void)
     sensor_activo = SENSOR_LIS3DSH;
   }
 
-  uint8_t estado_pendiente = 1U;
-  uint32_t ultimo_muestreo_ms = HAL_GetTick();
+  HAL_NVIC_SetPriority(PendSV_IRQn, 15, 0);
 /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -133,40 +167,27 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    char comando[32];
-    if (CDC_LeerComando(comando, sizeof(comando)) && strcmp(comando, "CMD:ESTADO") == 0)
+    AtenderComando();
+    AtenderUSB();
+
+    Muestra muestra;
+    if (ExtraerMuestra(&muestra))
     {
-      estado_pendiente = 1U;
+      ProcesarMuestra(&muestra);
+    }
+    else if (cerrando)
+    {
+      RegistroSD_Finalizar();
+      cerrando = false;
+      anunciando_cierre = true;
+      sd_pendiente = true;
     }
 
-    if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED)
+    if (midiendo && RegistroSD_Sincronizar(HAL_GetTick()))
     {
-      estado_pendiente = 1U;
+      sd_pendiente = true;
     }
-    else if (estado_pendiente && EnviarEstado() == USBD_OK)
-    {
-      estado_pendiente = 0U;
-      continue;
-    }
-
-    uint32_t ahora = HAL_GetTick();
-    if ((ahora - ultimo_muestreo_ms) >= PERIODO_MUESTREO_MS)
-    {
-      // Si el lazo se retrasa, tomar una sola lectura y retomar el ritmo.
-      ultimo_muestreo_ms = ahora;
-      float ejes[3];
-      if (LeerAceleracion(ejes) && !estado_pendiente)
-      {
-        char linea[64];
-        int longitud = snprintf(linea, sizeof(linea), "RAW,%.5f,%.5f,%.5f\r\n",
-                                (double)ejes[0], (double)ejes[1], (double)ejes[2]);
-        if (longitud > 0 && (size_t)longitud < sizeof(linea))
-        {
-          // Un USB ocupado puede perder una línea sin detener la adquisición.
-          CDC_Transmit_HS((uint8_t *)linea, (uint16_t)longitud);
-        }
-      }
-    }
+    HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, midiendo || cerrando ? GPIO_PIN_SET : GPIO_PIN_RESET);
   }
   /* USER CODE END 3 */
 }
@@ -193,10 +214,11 @@ void SystemClock_Config(void)
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI48|RCC_OSCILLATORTYPE_HSI|RCC_OSCILLATORTYPE_LSI;
   RCC_OscInitStruct.HSIState = RCC_HSI_DIV1;
   RCC_OscInitStruct.HSICalibrationValue = 64;
   RCC_OscInitStruct.HSI48State = RCC_HSI48_ON;
+  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSI;
   RCC_OscInitStruct.PLL.PLLM = 4;
@@ -328,6 +350,38 @@ static void MX_I2C2_Init(void)
 }
 
 /**
+  * @brief RTC Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_RTC_Init(void)
+{
+  /* USER CODE BEGIN RTC_Init 0 */
+
+  /* USER CODE END RTC_Init 0 */
+
+  /* USER CODE BEGIN RTC_Init 1 */
+
+  /* USER CODE END RTC_Init 1 */
+  hrtc.Instance = RTC;
+  hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
+  hrtc.Init.AsynchPrediv = 124;
+  hrtc.Init.SynchPrediv = 255;
+  hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
+  hrtc.Init.OutPutRemap = RTC_OUTPUT_REMAP_NONE;
+  hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
+  hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
+  if (HAL_RTC_Init(&hrtc) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /* USER CODE BEGIN RTC_Init 2 */
+
+  /* USER CODE END RTC_Init 2 */
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -343,7 +397,15 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOA_CLK_ENABLE();
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
+  __HAL_RCC_GPIOE_CLK_ENABLE();
+  HAL_GPIO_WritePin(GPIOE, GPIO_PIN_3, GPIO_PIN_RESET);
 
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = GPIO_PIN_3;
+  gpio.Mode = GPIO_MODE_OUTPUT_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOE, &gpio);
   /* USER CODE END MX_GPIO_Init_2 */
 }
 
@@ -391,10 +453,180 @@ static uint8_t LeerAceleracion(float ejes[3])
 
 static uint8_t EnviarEstado(void)
 {
-  char linea[64];
+  char linea[96];
   int longitud = snprintf(linea, sizeof(linea),
-                          "[BOOT] fw=BANCO_PRUEBAS sensor=%s fs=%lu\r\n",
-                          NombreSensor(), (unsigned long)(1000U / PERIODO_MUESTREO_MS));
+                          "[BOOT] fw=BANCO_PRUEBAS sensor=%s fs=%lu ts=1 rtc=%s sd=2\r\n",
+                          NombreSensor(), (unsigned long)(1000U / PERIODO_MUESTREO_MS),
+                          Reloj_TieneUTC() ? "utc" : "sin_hora");
+  if (longitud <= 0 || (size_t)longitud >= sizeof(linea))
+  {
+    return USBD_FAIL;
+  }
+  return CDC_Transmit_HS((uint8_t *)linea, (uint16_t)longitud);
+}
+void Muestreo_Programar(void)
+{
+  if (midiendo && (HAL_GetTick() - ultimo_tick) >= PERIODO_MUESTREO_MS)
+  {
+    SCB->ICSR = SCB_ICSR_PENDSVSET_Msk;
+  }
+}
+
+void Muestreo_Interrupcion(void)
+{
+  uint32_t ahora = HAL_GetTick();
+  uint32_t intervalos = (ahora - ultimo_tick) / PERIODO_MUESTREO_MS;
+  if (!midiendo || intervalos == 0U)
+  {
+    return;
+  }
+  ultimo_tick += intervalos * PERIODO_MUESTREO_MS;
+  secuencia += intervalos;
+
+  uint32_t indice = producidas;
+  if (indice - extraidas >= CAPACIDAD_MUESTRAS)
+  {
+    return;
+  }
+
+  Muestra propia = {.secuencia = secuencia, .tick = ahora};
+  Reloj_LeerUTC(&hrtc, &propia.utc_s, &propia.utc_ms);
+  if (LeerAceleracion(propia.ejes))
+  {
+    muestras[indice % CAPACIDAD_MUESTRAS] = propia;
+    __DMB();
+    producidas = indice + 1U;
+  }
+}
+
+static bool ExtraerMuestra(Muestra *muestra)
+{
+  uint32_t indice = extraidas;
+  if (indice == producidas)
+  {
+    return false;
+  }
+  __DMB();
+  *muestra = muestras[indice % CAPACIDAD_MUESTRAS];
+  __DMB();
+  extraidas = indice + 1U;
+  return true;
+}
+
+static void ProcesarMuestra(const Muestra *muestra)
+{
+  char utc[20] = "";
+  if (muestra->utc_s != 0U)
+  {
+    snprintf(utc, sizeof(utc), "%lu.%03u", (unsigned long)muestra->utc_s, (unsigned int)muestra->utc_ms);
+  }
+
+  TramaUSB *trama = &tramas[siguiente_usb];
+  int longitud = snprintf(trama->linea, sizeof(trama->linea), "RAW,%.5f,%.5f,%.5f,%lu,%lu,%s\r\n",
+                          (double)muestra->ejes[0], (double)muestra->ejes[1], (double)muestra->ejes[2],
+                          (unsigned long)muestra->secuencia, (unsigned long)muestra->tick, utc);
+  if (longitud <= 4 || (size_t)longitud >= sizeof(trama->linea))
+  {
+    return;
+  }
+
+  if (RegistroSD_Agregar(trama->linea + 4, (size_t)longitud - 4U))
+  {
+    sd_pendiente = true;
+  }
+
+  uint8_t indice_proximo = (uint8_t)(((unsigned int)siguiente_usb + 1U) % CAPACIDAD_USB);
+  if (hUsbDeviceHS.dev_state == USBD_STATE_CONFIGURED && indice_proximo != primera_usb)
+  {
+    trama->longitud = (uint8_t)longitud;
+    siguiente_usb = indice_proximo;
+  }
+}
+
+static void AtenderComando(void)
+{
+  char comando[32];
+  if (!CDC_LeerComando(comando, sizeof(comando)))
+  {
+    return;
+  }
+
+  if (strcmp(comando, "CMD:ESTADO") == 0)
+  {
+    boot_pendiente = sd_pendiente = true;
+  }
+  else if (strncmp(comando, "CMD:RTC,", 8U) == 0)
+  {
+    if (!midiendo && !cerrando)
+    {
+      Reloj_AjustarUTC(&hrtc, comando + 8);
+    }
+    boot_pendiente = true;
+  }
+  else if (strcmp(comando, "CMD:INICIAR") == 0)
+  {
+    if (!midiendo && !cerrando && !anunciando_cierre &&
+        RegistroSD_Iniciar(sensor_activo != SENSOR_NINGUNO))
+    {
+      producidas = extraidas = secuencia = 0;
+      ultimo_tick = HAL_GetTick();
+      __DMB();
+      midiendo = true;
+    }
+    sd_pendiente = true;
+  }
+  else if (strcmp(comando, "CMD:FINALIZAR") == 0)
+  {
+    if (midiendo)
+    {
+      midiendo = false;
+      cerrando = true;
+    }
+    else if (!cerrando)
+    {
+      sd_pendiente = true;
+    }
+  }
+}
+
+static void AtenderUSB(void)
+{
+  if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED)
+  {
+    primera_usb = siguiente_usb = 0;
+    boot_pendiente = sd_pendiente = true;
+    anunciando_cierre = false;
+    return;
+  }
+
+  if (boot_pendiente)
+  {
+    boot_pendiente = EnviarEstado() != USBD_OK;
+    return;
+  }
+  if (sd_pendiente && (!anunciando_cierre || primera_usb == siguiente_usb))
+  {
+    if (EnviarEstadoSD() == USBD_OK)
+    {
+      sd_pendiente = anunciando_cierre = false;
+    }
+    return;
+  }
+
+  if (primera_usb != siguiente_usb)
+  {
+    TramaUSB *trama = &tramas[primera_usb];
+    if (CDC_Transmit_HS((uint8_t *)trama->linea, trama->longitud) == USBD_OK)
+    {
+      primera_usb = (uint8_t)(((unsigned int)primera_usb + 1U) % CAPACIDAD_USB);
+    }
+  }
+}
+
+static uint8_t EnviarEstadoSD(void)
+{
+  char linea[64];
+  int longitud = RegistroSD_Mensaje(linea, sizeof(linea));
   if (longitud <= 0 || (size_t)longitud >= sizeof(linea))
   {
     return USBD_FAIL;

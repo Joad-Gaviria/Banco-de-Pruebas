@@ -54,6 +54,8 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+void Muestreo_Programar(void);
+void Muestreo_Interrupcion(void);
 
 /* USER CODE END EFP */
 

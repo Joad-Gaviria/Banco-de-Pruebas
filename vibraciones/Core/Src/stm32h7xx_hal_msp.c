@@ -206,6 +206,74 @@ void HAL_I2C_MspDeInit(I2C_HandleTypeDef* hi2c)
 
 }
 
+void HAL_RTC_MspInit(RTC_HandleTypeDef *rtc)
+{
+  if (rtc->Instance == RTC)
+  {
+    /* USER CODE BEGIN RTC_MspInit 0 */
+
+    /* USER CODE END RTC_MspInit 0 */
+    RCC_PeriphCLKInitTypeDef clock = {0};
+    clock.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+    clock.RTCClockSelection = RCC_RTCCLKSOURCE_LSI;
+    HAL_PWR_EnableBkUpAccess();
+    if (HAL_RCCEx_PeriphCLKConfig(&clock) != HAL_OK)
+    {
+      Error_Handler();
+    }
+    __HAL_RCC_RTC_CLK_ENABLE();
+    __HAL_RCC_RTC_ENABLE();
+    /* USER CODE BEGIN RTC_MspInit 1 */
+
+    /* USER CODE END RTC_MspInit 1 */
+  }
+}
+
+void HAL_SD_MspInit(SD_HandleTypeDef *sd)
+{
+  if (sd->Instance != SDMMC1)
+  {
+    return;
+  }
+
+  RCC_PeriphCLKInitTypeDef reloj = {0};
+  reloj.PeriphClockSelection = RCC_PERIPHCLK_SDMMC;
+  reloj.SdmmcClockSelection = RCC_SDMMCCLKSOURCE_PLL;
+  if (HAL_RCCEx_PeriphCLKConfig(&reloj) != HAL_OK)
+  {
+    return;
+  }
+
+  __HAL_RCC_SDMMC1_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12;
+  gpio.Mode = GPIO_MODE_AF_PP;
+  gpio.Pull = GPIO_NOPULL;
+  gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+  gpio.Alternate = GPIO_AF12_SDMMC1;
+  HAL_GPIO_Init(GPIOC, &gpio);
+  gpio.Pin = GPIO_PIN_2;
+  HAL_GPIO_Init(GPIOD, &gpio);
+
+  HAL_NVIC_SetPriority(SDMMC1_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(SDMMC1_IRQn);
+}
+
+void HAL_SD_MspDeInit(SD_HandleTypeDef *sd)
+{
+  if (sd->Instance == SDMMC1)
+  {
+    HAL_NVIC_DisableIRQ(SDMMC1_IRQn);
+    HAL_NVIC_ClearPendingIRQ(SDMMC1_IRQn);
+    __HAL_RCC_SDMMC1_CLK_DISABLE();
+    HAL_GPIO_DeInit(GPIOC, GPIO_PIN_8 | GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12);
+    HAL_GPIO_DeInit(GPIOD, GPIO_PIN_2);
+  }
+}
+
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */

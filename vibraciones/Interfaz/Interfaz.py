@@ -1,1131 +1,650 @@
-import sys
-import os
-import csv
-import serial
-import serial.tools.list_ports
+"""Visualizador USB de aceleración triaxial para Atlas X."""
+
 from collections import deque
+from datetime import datetime, timezone
+from math import ceil, floor, isfinite, log10
+from pathlib import Path
+import sys
+from time import perf_counter, time_ns
+from typing import NamedTuple
 
-from datetime import datetime
+from sesion_local import CARPETA, CopiaSesion
 
-from PyQt6.QtSvgWidgets import QSvgWidget
-
+import serial
+from serial.tools import list_ports
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication,
-    QWidget,
-    QLabel,
-    QPushButton,
-    QVBoxLayout,
-    QHBoxLayout,
-    QGridLayout,
-    QMessageBox,
-    QFrame,
-    QFileDialog,
-    QComboBox,
-    QLineEdit,
-    QSizePolicy,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+    QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QPixmap, QFont
 
-import matplotlib
+VENTANA_S = 10
+BAUDIOS = 115200
+MODULO_U32 = 2**32
+EPOCH_2000 = 946684800
+EPOCH_2100 = 4102444800
+LOGOS = Path(__file__).resolve().parent / "Logo"
+FONDO = "#101d2a"
+SUPERFICIE = "#142637"
+GRAFICA = "#112231"
+LINEA = "#2a4255"
+TEXTO = "#f3f0e7"
+SECUNDARIO = "#a8bbc7"
+ORO = "#e2bd7e"
+EJES = (("X", "#82d4fa"), ("Y", "#f3c780"), ("Z", "#9de2bd"))
 
-matplotlib.use("QtAgg")
+ESTILO = f"""
+QMainWindow, QWidget#principal {{ background: {FONDO}; color: {TEXTO}; }}
+QLabel, QCheckBox {{ color: {TEXTO}; background: transparent; }}
+QLabel[muted="true"] {{ color: {SECUNDARIO}; }}
+QFrame#consola {{ background: {SUPERFICIE}; border: 1px solid {LINEA}; border-radius: 8px; }}
+QComboBox, QPushButton {{
+    color: {TEXTO}; background: #1b3143; border: 1px solid #3e576a;
+    border-radius: 5px; padding: 5px 12px; min-height: 25px;
+}}
+QCheckBox::indicator {{ width: 13px; height: 13px; border: 1px solid {SECUNDARIO}; border-radius: 3px; background: {GRAFICA}; }}
+QCheckBox::indicator:checked {{ background: {ORO}; border-color: {ORO}; }}
+QComboBox::drop-down {{ width: 22px; }}
+QComboBox QAbstractItemView {{ color: {TEXTO}; background: #1b3143; selection-background-color: #355167; }}
+QPushButton:hover:enabled {{ background: #294256; }}
+QPushButton#conexion {{ color: #172631; background: {ORO}; border-color: {ORO}; font-weight: 700; }}
+QPushButton#conexion:hover:enabled {{ background: #f0cd91; }}
+QPushButton:disabled, QComboBox:disabled {{ color: #8d9da7; background: #172a3a; border-color: {LINEA}; }}
+QPushButton:focus, QComboBox:focus, QCheckBox:focus {{ border: 2px solid #a1d9f3; }}
+"""
 
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.figure import Figure
+
+def etiqueta(texto, puntos=10, *, fuerte=False, tenue=False):
+    widget = QLabel(texto)
+    fuente = QFont("Segoe UI", puntos)
+    fuente.setBold(fuerte)
+    widget.setFont(fuente)
+    if tenue:
+        widget.setProperty("muted", True)
+    return widget
 
 
-class SpectraCanvas(FigureCanvas):
-    def __init__(self, parent=None):
-        self.fig = Figure(figsize=(10, 6), facecolor="#0E1E2E")
-        # Subplot para Espectro (FFT)
-        self.ax = self.fig.add_subplot(211)
-        # Subplot para Osciloscopio RAW
-        self.ax_raw = self.fig.add_subplot(212)
-
-        super().__init__(self.fig)
-        self.setParent(parent)
-        self.ax.set_facecolor("#1E3A50")
-        self.ax_raw.set_facecolor("#1E3A50")
-        self.fig.tight_layout(pad=3.0)
+class Lectura(NamedTuple):
+    ejes: tuple[float, float, float]
+    numero: int | None = None
+    tick_ms: int | None = None
+    utc_ms: int | None = None
 
 
-class SismografoApp(QWidget):
+def interpretar_linea(linea):
+    """Devuelve una muestra o los datos anunciados por el firmware."""
+    if linea.startswith(b"RAW,"):
+        campos = linea.split(b",")
+        if len(campos) not in (4, 7):
+            return None
+        try:
+            x, y, z = (float(campo) for campo in campos[1:4])
+        except ValueError:
+            return None
+        ejes = (x, y, z)
+        if not all(isfinite(valor) and abs(valor) <= 2.1 for valor in ejes):
+            return None
+        if len(campos) == 4:
+            return Lectura(ejes)
+
+        secuencia, tick, utc = campos[4:]
+        if any(not campo.isdigit() or len(campo) > 10 or int(campo) >= MODULO_U32
+               for campo in (secuencia, tick)):
+            return None
+        utc_ms = None
+        if utc:
+            segundos, separador, milis = utc.partition(b".")
+            if (not separador or not segundos.isdigit() or not milis.isdigit() or
+                    len(segundos) not in (9, 10) or len(milis) != 3 or
+                    not EPOCH_2000 <= int(segundos) < EPOCH_2100):
+                return None
+            utc_ms = int(segundos) * 1000 + int(milis)
+        return Lectura(ejes, int(secuencia), int(tick), utc_ms)
+
+    if linea.startswith(b"[BOOT] fw=BANCO_PRUEBAS "):
+        campos = dict(
+            palabra.split("=", 1)
+            for palabra in linea.decode("ascii", errors="replace").split()
+            if "=" in palabra
+        )
+        return campos
+
+    return None
+
+
+class Grafica(QWidget):
+    def __init__(self, muestras):
+        super().__init__()
+        self.muestras = muestras
+        self.ultimo_t = 0.0
+        self.reloj_dispositivo = False
+        self.escala_fija = False
+        self.setMinimumHeight(315)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setAccessibleName("Tres gráficas de aceleración en g, con una escala de tiempo compartida")
+
+    def paintEvent(self, evento):
+        pintor = QPainter(self)
+        pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pintor.setPen(QPen(QColor(LINEA), 1))
+        pintor.setBrush(QColor(GRAFICA))
+        pintor.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+        izquierda, derecha = 74, self.width() - 143
+        inicio = max(0.0, self.ultimo_t - VENTANA_S)
+        alto = (self.height() - 58) / 3
+        muestras = list(self.muestras)
+        for eje, (nombre, color) in enumerate(EJES):
+            area = QRectF(izquierda, 17 + eje * alto, derecha - izquierda, alto - 15)
+            self.dibujar_eje(pintor, area, inicio, muestras, eje, nombre, color)
+
+        etiqueta_tiempo = ("Tiempo desde la primera lectura · reloj del STM32 (s)"
+                           if self.reloj_dispositivo else "Tiempo desde la conexión · recepción en el PC (s)")
+        self.rotulo(pintor, QRectF(izquierda, self.height() - 27, derecha - izquierda, 21),
+                    etiqueta_tiempo, SECUNDARIO,
+                    alinear=Qt.AlignmentFlag.AlignCenter)
+        if not muestras:
+            self.rotulo(pintor, QRectF(izquierda, 20, derecha - izquierda, self.height() - 64),
+                        "A la espera de lecturas del STM32", TEXTO, 12,
+                        alinear=Qt.AlignmentFlag.AlignCenter)
+
+    @staticmethod
+    def rotulo(pintor, area, texto, color, puntos=9, alinear=Qt.AlignmentFlag.AlignLeft, fuerte=False):
+        fuente = QFont("Segoe UI", puntos)
+        fuente.setBold(fuerte)
+        pintor.setFont(fuente)
+        pintor.setPen(QColor(color))
+        pintor.drawText(area, int(alinear | Qt.AlignmentFlag.AlignVCenter), texto)
+
+    def dibujar_eje(self, pintor, area, inicio, muestras, eje, nombre, color):
+        valores = [muestra[eje + 1] for muestra in muestras]
+        if self.escala_fija or not valores:
+            minimo, maximo = -2.0, 2.0
+        else:
+            bajo, alto = min(valores), max(valores)
+            margen = max((alto - bajo) * 0.12, 0.035)
+            paso = 10 ** floor(log10((alto - bajo + 2 * margen) / 2))
+            minimo = floor((bajo - margen) / paso) * paso
+            maximo = ceil((alto + margen) / paso) * paso
+
+        for fraccion in (0, 0.5, 1):
+            y = area.top() + fraccion * area.height()
+            nivel = maximo - fraccion * (maximo - minimo)
+            pintor.setPen(QPen(QColor(LINEA), 1))
+            pintor.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+            texto = f"{nivel:.2f}" if abs(nivel) >= 0.005 else "0.00"
+            self.rotulo(pintor, QRectF(7, y - 9, area.left() - 16, 18), texto, SECUNDARIO,
+                        alinear=Qt.AlignmentFlag.AlignRight)
+
+        primer_tick = ceil(inicio / 2) * 2
+        for tiempo in range(primer_tick, floor(inicio + VENTANA_S) + 1, 2):
+            x = area.left() + (tiempo - inicio) * area.width() / VENTANA_S
+            pintor.setPen(QPen(QColor(LINEA), 1))
+            pintor.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+            if eje == 2:
+                self.rotulo(pintor, QRectF(x - 15, area.bottom() + 3, 30, 18),
+                            str(tiempo), SECUNDARIO, alinear=Qt.AlignmentFlag.AlignCenter)
+
+        self.rotulo(pintor, QRectF(area.right() + 18, area.center().y() - 24, 112, 18),
+                    f"Eje {nombre}", color, 10, fuerte=True)
+        nivel_actual = f"{valores[-1]:+.3f} g" if valores else "— g"
+        self.rotulo(pintor, QRectF(area.right() + 18, area.center().y() - 3, 112, 23),
+                    nivel_actual, TEXTO, 14, fuerte=True)
+
+        pintor.save()
+        pintor.setClipRect(area.adjusted(0, -1, 0, 1))
+        pintor.setPen(QPen(QColor(color), 1.4))
+        trazo = QPainterPath()
+        anterior = None
+        for muestra, valor in zip(muestras, valores):
+            t = muestra[0]
+            x = area.left() + (t - inicio) * area.width() / VENTANA_S
+            y = area.bottom() - (valor - minimo) * area.height() / (maximo - minimo)
+            punto = QPointF(x, y)
+            if anterior is None or t - anterior > 0.15:
+                trazo.moveTo(punto)
+                pintor.drawPoint(punto)
+            else:
+                trazo.lineTo(punto)
+            anterior = t
+        pintor.drawPath(trazo)
+        pintor.restore()
+
+
+class BancoPruebas(QMainWindow):
     def __init__(self):
         super().__init__()
-
-        self.setWindowTitle("MONUMENTA SPECTRA - Monitoreo Estructural")
-        self.resize(1200, 900)
-
-        # =========================
-        # COLORES
-        # =========================
-        self.color_bg_dark = "#0E1E2E"
-        self.color_bg_mid = "#132539"
-        self.color_bg_light = "#1A3050"
-        self.color_accent = "#907741"
-        self.color_text_light = "#E8E8E8"
-
-        self.setStyleSheet(f"""
-            QWidget {{
-                background-color: {self.color_bg_dark};
-                color: {self.color_text_light};
-                font-family: Segoe UI;
-            }}
-
-            QFrame {{
-                background-color: {self.color_bg_mid};
-                border-radius: 10px;
-            }}
-
-            QPushButton {{
-                background-color: {self.color_accent};
-                color: white;
-                border-radius: 6px;
-                padding: 8px;
-                font-weight: bold;
-            }}
-
-            QPushButton:hover {{
-                background-color: #A88554;
-            }}
-
-            QLineEdit, QComboBox {{
-                background-color: white;
-                color: black;
-                padding: 5px;
-                border-radius: 4px;
-            }}
-        """)
-
-        # =========================
-        # SERIAL
-        # =========================
-        self.ser = None
-        self.running = False
-        self.line_buffer = ""
-        self.connected_port = None  # Puerto actualmente conectado
-        self.connected_baud = None  # Baudrate actual
-        self.reconnect_attempts = 0  # Contador de intentos
-        self.max_reconnect_attempts = 10  # Máximo de reintentos
-        self.reconnect_delay = 500  # Milisegundos entre reintentos
-        self.is_reconnecting = False  # Bandera de reconexión
-
-        # =========================
-        # ESPECTRO Y ESTADO
-        # =========================
-        self.en_espectro = False
-        self.freqs = []
-        self.mags = []
-
-        self.freqs_tmp = []
-        self.mags_tmp = []
-
-        # =========================
-        # SALUD ESTRUCTURAL
-        # =========================
-        self.damage_index = 0.0
-        self.estado_di = 0
-        self.calibrado = False
-        self.mediciones_calib = 0
-
-        # =========================
-        # HISTORIAL SESION
-        # =========================
-        self.session_spectra = []
-
-        # =========================
-        # MONITOREO RAW Y LATENCIA
-        # =========================
-        self.raw_x = deque(maxlen=100)  # Últimas 100 muestras (1 seg a 100Hz)
-        self.raw_y = deque(maxlen=100)
-        self.raw_z = deque(maxlen=100)
-        self.firmware_peaks = []  # Almacena picos recibidos de UART
-        self.mcu_latency = "—"  # Tiempo T2
-        self.is_warming_up = True  # Estado inicial del filtro HP
-
-        # =========================
-        # INFORMACIÓN ALGORITMO MEJORADO
-        # =========================
-        self.n_candidatos = 0  # Picos candidatos detectados
-        self.n_picos_aceptados = 0  # Picos tras filtrado
-        self.mag_max_espectro = 0.0  # Magnitud máxima del espectro
-        self.tiempo_deteccion_ms = 0  # Tiempo de detección en ms
-        self.picos_con_snr = []  # Lista de (freq, mag, snr) para visualización mejorada
-
-        self.setup_ui()
-
-        # Timer principal
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_loop)
-        self.timer.start(100)
-
-        # Timer para reconexión automática
-        self.reconnect_timer = QTimer()
-        self.reconnect_timer.timeout.connect(self.attempt_reconnect)
-        self.reconnect_timer.setInterval(self.reconnect_delay)
-
-    # =========================================================
-    # UI
-    # =========================================================
-    def setup_ui(self):
-        main_layout = QVBoxLayout()
-
-        # =========================
-        # HEADER
-        # =========================
-
-        header = QHBoxLayout()
-
-        svg_path = os.path.join(os.path.dirname(__file__), "Logo", "Logo.svg")
-
-        if os.path.exists(svg_path):
-
-            svg_widget = QSvgWidget(svg_path)
-
-            svg_widget.setFixedSize(688, 90)
-            svg_widget.setSizePolicy(
-                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-            )
-
-            header.addWidget(svg_widget)
-
-        header.addStretch()
-
-        main_layout.addLayout(header)
-
-        # =========================
-        # PANEL CONEXION
-        # =========================
-        connection_frame = QFrame()
-        connection_layout = QGridLayout()
-
-        connection_layout.addWidget(QLabel("Puerto COM:"), 0, 0)
-
-        self.combo_ports = QComboBox()
-        self.combo_ports.setMinimumWidth(150)
-        connection_layout.addWidget(self.combo_ports, 0, 1)
-
-        self.btn_refresh = QPushButton("🔄 Actualizar")
-        self.btn_refresh.clicked.connect(self.actualizar_puertos)
-        connection_layout.addWidget(self.btn_refresh, 0, 2)
-
-        connection_layout.addWidget(QLabel("Baudrate:"), 0, 3)
-
-        self.input_baud = QLineEdit("115200")
-        self.input_baud.setMaximumWidth(120)
-        connection_layout.addWidget(self.input_baud, 0, 4)
-
-        self.btn_connect = QPushButton("🔗 Conectar")
-        self.btn_connect.clicked.connect(self.toggle_connection)
-        connection_layout.addWidget(self.btn_connect, 0, 5)
-
-        self.lbl_status = QLabel("● Desconectado")
-        self.lbl_status.setStyleSheet("color: #E74C3C; font-weight: bold;")
-        connection_layout.addWidget(self.lbl_status, 0, 6)
-
-        self.lbl_reconnect = QLabel("—")
-        self.lbl_reconnect.setStyleSheet("color: #F39C12; font-size: 9px;")
-        connection_layout.addWidget(self.lbl_reconnect, 1, 5, 1, 2)
-
-        self.lbl_debug = QLabel("—")
-        self.lbl_debug.setStyleSheet("color: #95A5A6;")
-        connection_layout.addWidget(self.lbl_debug, 1, 0, 1, 3)
-
-        self.lbl_spectrum_debug = QLabel("Espectros: 0 | DI: —")
-        self.lbl_spectrum_debug.setStyleSheet("color: #95A5A6; font-size: 8px;")
-        connection_layout.addWidget(self.lbl_spectrum_debug, 2, 0, 1, 7)
-
-        connection_frame.setLayout(connection_layout)
-        main_layout.addWidget(connection_frame)
-
-        # =========================
-        # PANEL SALUD
-        # =========================
-        health_frame = QFrame()
-        health_layout = QHBoxLayout()
-
-        self.lbl_di = QLabel("DI: —")
-        self.lbl_di.setFont(QFont("Consolas", 16, QFont.Weight.Bold))
-
-        self.lbl_estado = QLabel("SIN CALIBRAR")
-        self.lbl_estado.setFont(QFont("Segoe UI", 12, QFont.Weight.Bold))
-
-        self.lbl_calib = QLabel("Pendiente")
-        self.lbl_calib.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
-
-        self.lbl_latency = QLabel("Latencia MCU: —")
-        self.lbl_latency.setStyleSheet("color: #95A5A6; font-size: 10px;")
-
-        self.lbl_picos = QLabel("Picos: —")
-        self.lbl_picos.setStyleSheet("color: #95A5A6; font-size: 10px;")
-
-        health_layout.addWidget(self.lbl_di)
-        health_layout.addSpacing(40)
-        health_layout.addWidget(self.lbl_estado)
-        health_layout.addSpacing(40)
-        health_layout.addWidget(self.lbl_calib)
-        health_layout.addSpacing(20)
-        health_layout.addWidget(self.lbl_latency)
-        health_layout.addSpacing(20)
-        health_layout.addWidget(self.lbl_picos)
-        health_layout.addStretch()
-
-        health_frame.setLayout(health_layout)
-        main_layout.addWidget(health_frame)
-
-        # =========================
-        # PANEL ALGORITMO DE PICOS (NUEVO)
-        # =========================
-        peaks_algo_frame = QFrame()
-        peaks_algo_layout = QHBoxLayout()
-
-        self.lbl_candidatos = QLabel("Candidatos: —")
-        self.lbl_candidatos.setStyleSheet("color: #F39C12; font-size: 9px;")
-
-        self.lbl_picos_aceptados = QLabel("Aceptados: —")
-        self.lbl_picos_aceptados.setStyleSheet("color: #2ECC71; font-size: 9px;")
-
-        self.lbl_mag_max = QLabel("Mag Max: —")
-        self.lbl_mag_max.setStyleSheet("color: #3498DB; font-size: 9px;")
-
-        self.lbl_tiempo_deteccion = QLabel("T Detección: —")
-        self.lbl_tiempo_deteccion.setStyleSheet("color: #95A5A6; font-size: 9px;")
-
-        self.lbl_picos_snr = QLabel("Picos (SNR): —")
-        self.lbl_picos_snr.setStyleSheet("color: #E8E8E8; font-size: 9px;")
-
-        peaks_algo_layout.addWidget(self.lbl_candidatos)
-        peaks_algo_layout.addSpacing(15)
-        peaks_algo_layout.addWidget(self.lbl_picos_aceptados)
-        peaks_algo_layout.addSpacing(15)
-        peaks_algo_layout.addWidget(self.lbl_mag_max)
-        peaks_algo_layout.addSpacing(15)
-        peaks_algo_layout.addWidget(self.lbl_tiempo_deteccion)
-        peaks_algo_layout.addSpacing(15)
-        peaks_algo_layout.addWidget(self.lbl_picos_snr)
-        peaks_algo_layout.addStretch()
-
-        peaks_algo_frame.setLayout(peaks_algo_layout)
-        main_layout.addWidget(peaks_algo_frame)
-
-        # =========================
-        # BOTONES CSV
-        # =========================
-        csv_frame = QFrame()
-        csv_layout = QHBoxLayout()
-
-        self.btn_save_current = QPushButton("💾 Guardar espectro actual")
-        self.btn_save_current.clicked.connect(self.save_current_spectrum)
-
-        self.btn_save_session = QPushButton("📁 Guardar sesión completa")
-        self.btn_save_session.clicked.connect(self.save_session_spectra)
-
-        self.btn_clear_session = QPushButton("🗑 Limpiar sesión")
-        self.btn_clear_session.clicked.connect(self.clear_session)
-
-        csv_layout.addWidget(self.btn_save_current)
-        csv_layout.addWidget(self.btn_save_session)
-        csv_layout.addWidget(self.btn_clear_session)
-        csv_layout.addStretch()
-
-        csv_frame.setLayout(csv_layout)
-        main_layout.addWidget(csv_frame)
-
-        # =========================
-        # GRAFICO
-        # =========================
-        self.canvas = SpectraCanvas(self)
-        self.canvas.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
-        )
-
-        main_layout.addWidget(self.canvas)
-
-        self.setLayout(main_layout)
-
+        self.puerto = None
+        self.pendiente = b""
+        self.muestras = deque(maxlen=4096)
+        self.numero = 0
+        self.invalidas = 0
+        self.inicio = 0.0
+        self.reiniciar_reloj()
+        self.setWindowTitle("Atlas X | Banco de pruebas")
+        self.setWindowIcon(QIcon(str(LOGOS / "atlas-x-marca.png")))
+        self.setMinimumSize(710, 625)
+        self.resize(1100, 735)
+
+        principal = QWidget(objectName="principal")
+        self.setCentralWidget(principal)
+        diseno = QVBoxLayout(principal)
+        diseno.setContentsMargins(24, 19, 24, 17)
+        diseno.setSpacing(13)
+
+        cabecera = QHBoxLayout()
+        cabecera.setSpacing(20)
+        marca = QLabel()
+        marca.setAccessibleName("Atlas X")
+        imagen = QPixmap(str(LOGOS / "atlas-x-horizontal.png"))
+        marca.setPixmap(imagen.scaled(162, 38, Qt.AspectRatioMode.KeepAspectRatio,
+                                     Qt.TransformationMode.SmoothTransformation))
+        cabecera.addWidget(marca)
+        cabecera.addWidget(etiqueta("Banco de pruebas", 23, fuerte=True))
+        cabecera.addStretch()
+        self.estado = etiqueta("●  Desconectado", 10, fuerte=True)
+        cabecera.addWidget(self.estado)
+        diseno.addLayout(cabecera)
+
+        consola = QFrame(objectName="consola")
+        controles = QHBoxLayout(consola)
+        controles.setContentsMargins(13, 8, 13, 8)
+        controles.setSpacing(9)
+        puerto_lbl = etiqueta("Puerto USB", fuerte=True)
+        controles.addWidget(puerto_lbl)
+        self.puertos = QComboBox()
+        self.puertos.setAccessibleName("Puerto USB")
+        self.puertos.setMinimumWidth(100)
+        puerto_lbl.setBuddy(self.puertos)
+        controles.addWidget(self.puertos)
+        self.buscar = QPushButton("Actualizar")
+        self.buscar.clicked.connect(self.actualizar_puertos)
+        controles.addWidget(self.buscar)
+        self.conexion = QPushButton("Conectar", objectName="conexion")
+        self.conexion.clicked.connect(self.alternar_conexion)
+        controles.addWidget(self.conexion)
+        controles.addStretch()
+        self.sensor = etiqueta("Sensor: —", tenue=True)
+        controles.addWidget(self.sensor)
+        diseno.addWidget(consola)
+
+        sesion = QFrame(objectName="consola")
+        controles_sd = QHBoxLayout(sesion)
+        controles_sd.setContentsMargins(13, 8, 13, 8)
+        controles_sd.setSpacing(9)
+        self.grabar = QPushButton("Iniciar sesión")
+        self.grabar.setEnabled(False)
+        self.grabar.clicked.connect(self.alternar_sesion)
+        controles_sd.addWidget(self.grabar)
+        controles_sd.addStretch()
+        self.estado_sd = etiqueta("Conecta el STM32", tenue=True)
+        controles_sd.addWidget(self.estado_sd)
+        diseno.addWidget(sesion)
+        self.estado_copia = etiqueta("Copia PC · Guardado automático", tenue=True)
+        self.estado_copia.setToolTip(str(CARPETA))
+        diseno.addWidget(self.estado_copia)
+        self.sd_disponible = False
+        self.sesion = None
+        self.copia = None
+        self.orden_pendiente = None
+        self.espera_sd = QTimer(self, singleShot=True)
+        self.espera_sd.timeout.connect(self.expirar_sd)
+
+        barra_grafica = QHBoxLayout()
+        barra_grafica.addWidget(etiqueta("Aceleración triaxial", 13, fuerte=True))
+        barra_grafica.addStretch()
+        barra_grafica.addWidget(etiqueta(f"Últimos {VENTANA_S} s", tenue=True))
+        escala = QCheckBox("Fijar escala ±2 g")
+        escala.toggled.connect(self.cambiar_escala)
+        barra_grafica.addSpacing(8)
+        barra_grafica.addWidget(escala)
+        diseno.addLayout(barra_grafica)
+
+        self.grafica = Grafica(self.muestras)
+        diseno.addWidget(self.grafica, 1)
+        self.resumen = etiqueta("Selecciona el puerto y pulsa Conectar.", tenue=True)
+        self.resumen.setWordWrap(True)
+        diseno.addWidget(self.resumen)
+
+        self.receptor = QTimer(self, interval=8)
+        self.receptor.timeout.connect(self.leer_puerto)
+        self.refresco = QTimer(self, interval=40)
+        self.refresco.timeout.connect(self.refrescar)
         self.actualizar_puertos()
 
-    # =========================================================
-    # SERIAL
-    # =========================================================
     def actualizar_puertos(self):
-        self.combo_ports.clear()
-
-        ports = serial.tools.list_ports.comports()
-
-        for port in ports:
-            self.combo_ports.addItem(port.device)
-
-    def toggle_connection(self):
-        if not self.running:
-            self.connect_serial()
+        seleccionado = self.puertos.currentData()
+        self.puertos.clear()
+        for puerto in sorted(list_ports.comports()):
+            descripcion = puerto.description
+            etiqueta_puerto = puerto.device
+            if descripcion and descripcion != "n/a" and descripcion != puerto.device:
+                self.puertos.addItem(etiqueta_puerto, puerto.device)
+                self.puertos.setItemData(self.puertos.count() - 1, descripcion, Qt.ItemDataRole.ToolTipRole)
+            else:
+                self.puertos.addItem(etiqueta_puerto, puerto.device)
+        if self.puertos.count() == 0:
+            self.puertos.addItem("Sin puertos", None)
+            self.resumen.setText("Conecta el STM32 por USB y pulsa Actualizar.")
         else:
-            self.disconnect_serial(user_requested=True)
+            previo = self.puertos.findData(seleccionado)
+            if previo >= 0:
+                self.puertos.setCurrentIndex(previo)
+            self.resumen.setText("Selecciona el puerto y pulsa Conectar.")
+        self.conexion.setEnabled(self.puertos.currentData() is not None)
 
-    def connect_serial(self):
-        port = self.combo_ports.currentText()
+    def cambiar_escala(self, fija):
+        self.grafica.escala_fija = fija
+        self.grafica.update()
 
-        if not port:
-            QMessageBox.warning(self, "Advertencia", "Selecciona un puerto COM")
+    def alternar_conexion(self):
+        if self.puerto is not None:
+            self.cerrar_puerto()
             return
 
+        nombre = self.puertos.currentData()
+        if not nombre:
+            return
         try:
-            baudrate = int(self.input_baud.text())
+            self.puerto = serial.Serial(nombre, BAUDIOS, timeout=0, write_timeout=0.2)
+        except (serial.SerialException, OSError) as error:
+            self.resumen.setText(f"No se pudo abrir {nombre}. Cierra cualquier terminal que lo esté usando y vuelve a conectar. ({error})")
+            return
 
-            self.ser = serial.Serial(port, baudrate, timeout=0)
+        self.pendiente = b""
+        self.muestras.clear()
+        self.numero = self.invalidas = 0
+        self.grafica.ultimo_t = 0.0
+        self.grafica.reloj_dispositivo = False
+        self.reiniciar_reloj()
+        self.inicio = perf_counter()
+        self.sensor.setText("Sensor: —")
+        self.estado.setText(f"●  Conectado a {nombre}")
+        self.estado.setStyleSheet(f"color: {EJES[2][1]};")
+        self.conexion.setText("Desconectar")
+        self.puertos.setEnabled(False)
+        self.buscar.setEnabled(False)
+        self.estado_sd.setText("microSD · Consultando placa…")
+        try:
+            self.puerto.write(b"CMD:ESTADO\n")
+        except (serial.SerialException, OSError):
+            # El STM32 puede seguir enviando aunque no responda a la consulta.
+            pass
+        self.receptor.start()
+        self.refresco.start()
+        self.refrescar()
 
-            self.running = True
-            self.connected_port = port
-            self.connected_baud = baudrate
-            self.line_buffer = ""
-            self.is_reconnecting = False
-            self.reconnect_attempts = 0
-            self.reconnect_timer.stop()
+    def leer_puerto(self):
+        try:
+            disponibles = self.puerto.in_waiting
+            if disponibles:
+                self.procesar_bytes(self.puerto.read(min(disponibles, 65536)), perf_counter() - self.inicio)
+        except (serial.SerialException, OSError) as error:
+            self.cerrar_puerto(f"Se perdió la conexión USB. Vuelve a conectar el STM32. ({error})")
 
-            self.btn_connect.setText("🔌 Desconectar")
+    def procesar_bytes(self, datos, momento):
+        *lineas, self.pendiente = (self.pendiente + datos).split(b"\n")
+        for linea in lineas:
+            linea = linea.strip()
+            if linea.startswith(b"SD,"):
+                self.procesar_estado_sd(linea)
+                continue
+            evento = interpretar_linea(linea)
+            if isinstance(evento, Lectura):
+                self.agregar_lectura(evento, momento)
+                if self.copia is not None and evento.numero is not None:
+                    try:
+                        self.copia.escribir(linea, evento.numero)
+                    except (OSError, UnicodeError) as error:
+                        self.error_copia(error)
+            elif isinstance(evento, dict):
+                sensor = {
+                    "LIS3DSH": "LIS3DSH", "MPU6050": "MPU6050",
+                    "NINGUNO": "No detectado",
+                }.get(evento.get("sensor"), "—")
+                tasa = evento.get("fs", "")
+                nominal = f" · {tasa} Hz nominales" if tasa.isascii() and tasa.isdecimal() else ""
+                self.sensor.setText(f"Sensor: {sensor}{nominal}")
+                disponible = evento.get("sd") == "2"
+                if disponible != self.sd_disponible or not disponible:
+                    self.sd_disponible = disponible
+                    self.actualizar_control_sesion()
+                    self.estado_sd.setText("Esperando estado de la sesión…" if disponible
+                                           else "Firmware anterior · Solo visualización")
+                if evento.get("ts") == "1" and evento.get("rtc") == "sin_hora":
+                    self.sincronizar_rtc()
+            elif linea.startswith(b"RAW,"):
+                self.invalidas += 1
 
-            self.lbl_status.setText(f"● Conectado: {port}")
-            self.lbl_status.setStyleSheet("color: #2ECC71; font-weight: bold;")
-            self.lbl_reconnect.setText("—")
+        if len(self.pendiente) > 256:
+            self.pendiente = b""
 
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"No se pudo abrir el puerto:\n\n{e}")
+    def actualizar_control_sesion(self):
+        self.grabar.setText("Finalizar sesión" if self.sesion else "Iniciar sesión")
+        self.grabar.setEnabled(self.sd_disponible and self.puerto is not None
+                               and self.orden_pendiente is None)
 
-    def disconnect_serial(self, user_requested=False):
-        """
-        Desconecta el puerto serial.
-        Si user_requested=True, el usuario pidió desconectar (no reconectar automáticamente).
-        Si user_requested=False, fue una desconexión por error (intentar reconectar).
-        """
-        if user_requested:
-            self.running = False
-            self.is_reconnecting = False
-            self.reconnect_timer.stop()
+    def alternar_sesion(self):
+        if not self.sd_disponible or self.puerto is None or self.orden_pendiente:
+            return
+        orden = "FINALIZAR" if self.sesion else "INICIAR"
+        try:
+            self.puerto.write(f"CMD:{orden}\n".encode("ascii"))
+        except (serial.SerialException, OSError):
+            self.estado_sd.setText("Falló el envío del comando")
+            return
+        self.orden_pendiente = orden
+        self.estado_sd.setText("Abriendo la microSD…" if orden == "INICIAR" else "Cerrando la sesión…")
+        self.actualizar_control_sesion()
+        self.espera_sd.start(20000)
 
-        if self.ser and self.ser.is_open:
+    def aceptar_sesion(self, nombre):
+        if nombre != self.sesion:
+            self.cerrar_copia()
+            self.sesion = nombre
+            self.muestras.clear()
+            self.numero = self.invalidas = 0
+            self.grafica.ultimo_t = 0.0
+            self.grafica.reloj_dispositivo = False
+            self.reiniciar_reloj()
             try:
-                self.ser.close()
-            except:
-                pass
+                self.copia = CopiaSesion(nombre)
+                self.estado_copia.setText(f"Copia PC · {self.copia.ruta.name}")
+                self.estado_copia.setToolTip(str(self.copia.ruta))
+            except (OSError, ValueError) as error:
+                self.error_copia(error)
+        if self.orden_pendiente != "FINALIZAR":
+            self.espera_sd.stop()
+            self.orden_pendiente = None
 
-        if user_requested:
-            self.btn_connect.setText("🔗 Conectar")
-            self.lbl_status.setText("● Desconectado")
-            self.lbl_status.setStyleSheet("color: #E74C3C; font-weight: bold;")
-            self.lbl_reconnect.setText("—")
-            self.connected_port = None
-            self.connected_baud = None
-
-    def attempt_reconnect(self):
-        """Intenta reconectarse automáticamente al puerto."""
-        self.reconnect_attempts += 1
-
-        if self.reconnect_attempts > self.max_reconnect_attempts:
-            # Máximo de reintentos alcanzado
-            self.is_reconnecting = False
-            self.reconnect_timer.stop()
-            self.lbl_status.setText("● Desconectado (Máx. reintentos)")
-            self.lbl_status.setStyleSheet("color: #E74C3C; font-weight: bold;")
-            self.lbl_reconnect.setText("—")
+    def procesar_estado_sd(self, linea):
+        if not self.sd_disponible:
             return
-
-        try:
-            # Intentar reconectar
-            self.ser = serial.Serial(
-                self.connected_port, self.connected_baud, timeout=0
-            )
-            self.running = True
-            self.is_reconnecting = False
-            self.reconnect_timer.stop()
-            self.reconnect_attempts = 0
-            self.line_buffer = ""
-
-            self.lbl_status.setText(f"● Reconectado: {self.connected_port}")
-            self.lbl_status.setStyleSheet("color: #2ECC71; font-weight: bold;")
-            self.lbl_reconnect.setText("✓ Reconectado")
-
-        except Exception as e:
-            # Reconexión fallida, seguir intentando
-            self.lbl_reconnect.setText(
-                f"⟲ Reconectando... ({self.reconnect_attempts}/{self.max_reconnect_attempts})"
-            )
-
-    # =========================================================
-    # LOOP PRINCIPAL
-    # =========================================================
-    def update_loop(self):
-        self.read_serial_data()
-        self.update_health_labels()
-        self.update_plot()
-
-    # =========================================================
-    # LECTURA SERIAL
-    # =========================================================
-    def read_serial_data(self):
-        if not (self.ser and self.ser.is_open):
-            # Puerto cerrado/desconectado
-            if self.running and not self.is_reconnecting:
-                # Iniciar reconexión automática
-                self.is_reconnecting = True
-                self.reconnect_attempts = 0
-                self.lbl_status.setText("● Desconectado (Reconectando...)")
-                self.lbl_status.setStyleSheet("color: #F39C12; font-weight: bold;")
-                self.reconnect_timer.start()
-            return
-
-        try:
-            n = self.ser.in_waiting
-
-            if n == 0:
+        campos = linea.decode("ascii", errors="replace").split(",")
+        estado = campos[1]
+        if estado == "activa" and len(campos) == 3:
+            self.aceptar_sesion(campos[2])
+            if self.orden_pendiente != "FINALIZAR":
+                self.estado_sd.setText(f"{campos[2]} · Grabando en microSD")
+        elif estado == "activa_sin_sd" and len(campos) == 4:
+            self.aceptar_sesion(campos[2])
+            self.estado_sd.setText("microSD interrumpida · USB sigue activo")
+        elif estado == "fin" and len(campos) == 5 and campos[3].isdigit() and len(campos[3]) <= 10:
+            nombre, filas, resultado = campos[2], int(campos[3]), campos[4]
+            if resultado not in ("ok", "incompleta"):
                 return
+            if self.sesion == nombre:
+                self.cerrar_copia(confirmada=True, filas_sd=filas if resultado == "ok" else None)
+                self.sesion = None
+            self.espera_sd.stop()
+            self.orden_pendiente = None
+            self.estado_sd.setText(f"{nombre} guardado · {filas} lecturas" if resultado == "ok"
+                                   else "microSD · Sesión incompleta")
+        elif estado == "error" and len(campos) == 3:
+            mensajes = {"formato": "Usa una tarjeta FAT32", "montaje": "No se pudo leer la tarjeta",
+                        "sin_sensor": "No se detectó acelerómetro", "escritura": "No se pudo escribir el archivo"}
+            self.espera_sd.stop()
+            self.orden_pendiente = None
+            self.estado_sd.setText("microSD · " + mensajes.get(campos[2], "No se pudo abrir la sesión"))
+        elif estado == "lista":
+            if self.sesion is not None:
+                self.cerrar_copia()
+                self.sesion = None
+            self.espera_sd.stop()
+            self.orden_pendiente = None
+            self.estado_sd.setText("Lista para iniciar")
+        self.actualizar_control_sesion()
 
-            raw = self.ser.read(n)
-
-            self.line_buffer += raw.decode("utf-8", errors="ignore")
-
-        except (serial.SerialException, OSError, AttributeError) as e:
-            # Excepción al leer: puerto desconectado
-            if self.running and not self.is_reconnecting:
-                self.is_reconnecting = True
-                self.reconnect_attempts = 0
-                self.lbl_status.setText("● Desconectado (Reconectando...)")
-                self.lbl_status.setStyleSheet("color: #F39C12; font-weight: bold;")
-                self.reconnect_timer.start()
-            return
-        except Exception:
-            return
-
-        while "\n" in self.line_buffer:
-            line, self.line_buffer = self.line_buffer.split("\n", 1)
-
-            line = line.strip()
-
-            if line:
-                self.process_line(line)
-
-    def process_line(self, line):
-        if line.startswith("[BOOT] fw=BANCO_PRUEBAS "):
-            sensor = next((campo[7:] for campo in line.split() if campo.startswith("sensor=")), "NINGUNO")
-            self.lbl_status.setText(f"Banco de pruebas · {sensor}")
-            self.is_warming_up = False
-            return
-
-        self.lbl_debug.setText(line[:80])
-
-        # 1. Monitoreo RAW (Osciloscopio)
-        if line.startswith("RAW,"):
+    def expirar_sd(self):
+        self.orden_pendiente = None
+        self.actualizar_control_sesion()
+        self.estado_sd.setText("El STM32 aún no confirmó la operación")
+        if self.puerto is not None:
             try:
-                parts = line.split(",")
-                x = float(parts[1].strip())
-                y = float(parts[2].strip())
-                z = float(parts[3].strip())
-                self.raw_x.append(x)
-                self.raw_y.append(y)
-                self.raw_z.append(z)
-            except Exception as e:
-                pass
-            return
-
-        # 2. Estado de Filtro HP
-        if "[HP] Filtro en regimen" in line:
-            self.is_warming_up = False
-            return
-
-        # 3. Latencia de Procesamiento T2
-        if line.startswith("T2:"):
-            try:
-                self.mcu_latency = line.split("termino en ")[1]
-                self.lbl_latency.setText(f"Latencia MCU: {self.mcu_latency}")
-            except:
-                pass
-            return
-
-        # 4. Picos detectados por Firmware - TAMBIÉN PROCESA ESPECTRO ACUMULADO
-        if line.startswith("PICO "):
-            # Si tenemos datos acumulados, procesarlos como espectro completo
-            if len(self.freqs_tmp) > 2:
-                self.freqs = list(self.freqs_tmp)
-                self.mags = list(self.mags_tmp)
-
-                # Guardar en historial de sesión
-                self.session_spectra.append(
-                    {
-                        "timestamp": datetime.now(),
-                        "freqs": self.freqs.copy(),
-                        "mags": self.mags.copy(),
-                        "damage_index": self.damage_index,
-                        "estado": self.estado_di,
-                    }
-                )
-                self.freqs_tmp = []
-                self.mags_tmp = []
-                self.picos_con_snr.clear()  # Limpiar picos viejos
-
-            # Procesar el pico
-            try:
-                # Ejemplo: "PICO 1: 3.45 Hz mag=0.00123"
-                parts = line.split(":")
-                data = parts[1].split()  # Divide por espacios
-
-                freq = float(data[0])  # Toma "3.45"
-
-                # data[1] es "Hz", el valor de magnitud está en data[2] que es "mag=0.00123"
-                mag_part = data[2].split("=")[1]  # Toma lo que está después del "="
-                mag = float(mag_part)
-
-                self.firmware_peaks.append((freq, mag))
-            except Exception as e:
-                pass
-            return
-
-        # ── INFORMACIÓN DEL ALGORITMO MEJORADO DE PICOS ──
-        # Ejemplo: "[P] Candidatos=15, Aceptados=3, mag_max=0.000543"
-        if "[P] Candidatos=" in line and "Aceptados=" in line:
-            try:
-                # Parsear candidatos
-                start = line.find("Candidatos=") + len("Candidatos=")
-                end = line.find(",", start)
-                self.n_candidatos = int(line[start:end].strip())
-
-                # Parsear aceptados
-                start = line.find("Aceptados=") + len("Aceptados=")
-                end = line.find(",", start)
-                self.n_picos_aceptados = int(line[start:end].strip())
-
-                # Parsear mag_max
-                start = line.find("mag_max=") + len("mag_max=")
-                mag_max_str = line[start:].strip()
-                self.mag_max_espectro = float(mag_max_str)
-            except Exception as e:
-                pass
-            return
-
-        # ── INFORMACIÓN DE TIEMPO DE DETECCIÓN ──
-        # Ejemplo: "[P] Detección completada: 3 picos aceptados en 45 ms"
-        if "[P] Detección completada:" in line and "ms" in line:
-            try:
-                start = line.rfind(" ") - 2
-                end = line.rfind(" ms")
-                if start > 0 and end > start:
-                    self.tiempo_deteccion_ms = int(line[start:end].strip())
-            except Exception as e:
-                pass
-            return
-
-        # ── CANDIDATOS INDIVIDUALES CON SNR ──
-        # Ejemplo: "[P]   candidato 3: k=127 mag=0.000345 snr=2.34"
-        if "[P]   candidato " in line and "snr=" in line:
-            try:
-                # Parsear frecuencia (convertida desde k)
-                k_start = line.find("k=") + 2
-                k_end = line.find(" ", k_start)
-                k = int(line[k_start:k_end].strip())
-
-                # Parsear magnitud
-                mag_start = line.find("mag=") + 4
-                mag_end = line.find(" ", mag_start)
-                mag = float(line[mag_start:mag_end].strip())
-
-                # Parsear SNR
-                snr_start = line.find("snr=") + 4
-                snr_str = line[snr_start:].strip()
-                snr = float(snr_str)
-
-                # Convertir k a frecuencia (en Hz)
-                # freq = k * fs / (2 * N_2), con fs=100, N_2=256
-                freq = k * 100.0 / (2 * 256)
-
-                # Guardar pico con SNR para visualización
-                self.picos_con_snr.append((freq, mag, snr))
-
-            except Exception as e:
-                pass
-            return
-
-        # 5. Calibración - TAMBIÉN PROCESA ESPECTRO ACUMULADO
-        if line.startswith("[CALIB]"):
-            # Si tenemos datos acumulados, procesarlos como espectro completo
-            if len(self.freqs_tmp) > 2:
-                self.freqs = list(self.freqs_tmp)
-                self.mags = list(self.mags_tmp)
-
-                # Guardar en historial de sesión
-                self.session_spectra.append(
-                    {
-                        "timestamp": datetime.now(),
-                        "freqs": self.freqs.copy(),
-                        "mags": self.mags.copy(),
-                        "damage_index": self.damage_index,
-                        "estado": self.estado_di,
-                    }
-                )
-                self.freqs_tmp = []
-                self.mags_tmp = []
-                self.picos_con_snr.clear()  # Limpiar picos viejos
-
-            if "Medicion" in line:
-                try:
-                    parts = line.split()
-                    idx = parts.index("Medicion")
-                    self.mediciones_calib = int(parts[idx + 1])
-                except:
-                    pass
-
-            elif "CALIBRADO" in line:
-                self.calibrado = True
-                self.mediciones_calib = 5
-            return
-
-        # =========================
-        # DAMAGE INDEX
-        # =========================
-        if line.startswith("DI:"):
-            try:
-                parts = line.split()
-
-                di_str = parts[0].replace("DI:", "")
-                estado_str = parts[1].replace("Estado:", "")
-
-                self.damage_index = float(di_str)
-                self.estado_di = int(estado_str)
-
-            except:
+                self.puerto.write(b"CMD:ESTADO\n")
+            except (serial.SerialException, OSError):
                 pass
 
-            return
-
-        # =========================
-        # DATOS DE ESPECTRO (Sin marcadores explícitos)
-        # Detectar patrón: número,número
-        # =========================
-        line_clean = line.strip()
-        if (
-            "," in line_clean
-            and not line_clean.startswith("[")
-            and not line_clean.startswith("(")
-        ):
+    def error_copia(self, error):
+        copia, self.copia = self.copia, None
+        if copia is not None:
             try:
-                parts = line_clean.split(",")
-                if len(parts) == 2:
-                    f = float(parts[0].strip())
-                    m = float(parts[1].strip())
-
-                    # Validar que sean valores razonables (freq > 0, mag > 0)
-                    if f >= 0 and m >= 0:
-                        self.freqs_tmp.append(f)
-                        self.mags_tmp.append(m)
-
-            except ValueError:
+                copia.cerrar()
+            except OSError:
                 pass
+        self.estado_copia.setText("Copia PC · No se pudo guardar")
+        self.estado_copia.setToolTip(str(error))
 
-        # =========================
-        # MARCADORES EXPLÍCITOS (por si el firmware después los agrega)
-        # =========================
-        if line.strip() == "ESPECTRO_START":
-            self.freqs_tmp = []
-            self.mags_tmp = []
+    def cerrar_copia(self, *, confirmada=False, filas_sd=None):
+        copia, self.copia = self.copia, None
+        if copia is None:
             return
-
-        if line.strip() == "ESPECTRO_END":
-            if len(self.freqs_tmp) > 2:
-                self.freqs = list(self.freqs_tmp)
-                self.mags = list(self.mags_tmp)
-
-                # Guardar en historial de sesión
-                self.session_spectra.append(
-                    {
-                        "timestamp": datetime.now(),
-                        "freqs": self.freqs.copy(),
-                        "mags": self.mags.copy(),
-                        "damage_index": self.damage_index,
-                        "estado": self.estado_di,
-                    }
-                )
-
-            self.firmware_peaks.clear()  # Limpiar picos después de procesar espectro
-            self.picos_con_snr.clear()  # Limpiar picos con SNR también
-            self.freqs_tmp = []
-            self.mags_tmp = []
-            return
-
-        # =========================
-        # DAMAGE INDEX
-        # =========================
-        if line.startswith("DI:"):
-            try:
-                parts = line.split()
-
-                di_str = parts[0].replace("DI:", "")
-                estado_str = parts[1].replace("Estado:", "")
-
-                self.damage_index = float(di_str)
-                self.estado_di = int(estado_str)
-
-            except:
-                pass
-
-            return
-
-        # =========================
-        # CALIBRACION
-        # =========================
-        if line.startswith("[CALIB]"):
-
-            if "Medicion" in line:
-                try:
-                    parts = line.split()
-                    idx = parts.index("Medicion")
-                    self.mediciones_calib = int(parts[idx + 1])
-                except:
-                    pass
-
-            elif "CALIBRADO" in line:
-                self.calibrado = True
-                self.mediciones_calib = 5
-
-    # =========================================================
-    # LABELS
-    # =========================================================
-    def update_health_labels(self):
-        di_percent = self.damage_index * 100
-
-        self.lbl_di.setText(f"DI: {di_percent:.2f}%")
-
-        if not self.calibrado:
-            self.lbl_estado.setText("SIN CALIBRAR")
-            self.lbl_estado.setStyleSheet("color: #95A5A6;")
-
-        elif self.estado_di == 0:
-            self.lbl_estado.setText("✓ SANO")
-            self.lbl_estado.setStyleSheet("color: #2ECC71;")
-
-        elif self.estado_di == 1:
-            self.lbl_estado.setText("⚠ VIGILAR")
-            self.lbl_estado.setStyleSheet("color: #F39C12;")
-
-        else:
-            self.lbl_estado.setText("🚨 ALERTA")
-            self.lbl_estado.setStyleSheet("color: #E74C3C;")
-
-        if not self.calibrado:
-            self.lbl_calib.setText(f"Calibración: {self.mediciones_calib}/5")
-        else:
-            self.lbl_calib.setText("✓ Calibrado")
-            self.lbl_calib.setStyleSheet("color: #2ECC71;")
-
-        # Actualizar información del algoritmo mejorado
-        if self.n_candidatos > 0:
-            self.lbl_candidatos.setText(f"Candidatos: {self.n_candidatos}")
-        else:
-            self.lbl_candidatos.setText("Candidatos: —")
-
-        if self.n_picos_aceptados > 0:
-            self.lbl_picos_aceptados.setText(f"Aceptados: {self.n_picos_aceptados}")
-        else:
-            self.lbl_picos_aceptados.setText("Aceptados: —")
-
-        if self.mag_max_espectro > 0:
-            self.lbl_mag_max.setText(f"Mag Max: {self.mag_max_espectro:.6f}")
-        else:
-            self.lbl_mag_max.setText("Mag Max: —")
-
-        if self.tiempo_deteccion_ms > 0:
-            self.lbl_tiempo_deteccion.setText(
-                f"T Detección: {self.tiempo_deteccion_ms} ms"
-            )
-        else:
-            self.lbl_tiempo_deteccion.setText("T Detección: —")
-
-        # Actualizar label de picos con SNR
-        if self.picos_con_snr:
-            picos_str = " | ".join(
-                [
-                    f"{f:.1f}Hz(SNR:{snr:.1f})"
-                    for f, m, snr in sorted(self.picos_con_snr, key=lambda x: x[0])
-                ]
-            )
-            self.lbl_picos_snr.setText(f"Picos (SNR): {picos_str}")
-        elif self.firmware_peaks:
-            picos_str = " - ".join(
-                [
-                    f"{f:.1f} Hz"
-                    for f, m in sorted(self.firmware_peaks, key=lambda x: x[0])
-                ]
-            )
-            self.lbl_picos.setText(f"Picos: {picos_str}")
-        else:
-            self.lbl_picos.setText("Picos: —")
-            self.lbl_picos_snr.setText("Picos (SNR): —")
-
-    # =========================================================
-    # GRAFICO
-    # =========================================================
-    def update_plot(self):
-        ax = self.canvas.ax
-        ax_raw = self.canvas.ax_raw
-
-        # --- Gráfico de Osciloscopio RAW ---
-        ax_raw.clear()
-        if self.raw_x:
-            ax_raw.plot(list(self.raw_x), color="#E74C3C", label="X", linewidth=1)
-            ax_raw.plot(list(self.raw_y), color="#2ECC71", label="Y", linewidth=1)
-            ax_raw.plot(list(self.raw_z), color="#3498DB", label="Z", linewidth=1)
-
-        ax_raw.set_ylabel("Aceleración (g)", color=self.color_text_light, fontsize=9)
-        ax_raw.set_ylim([-2, 2])  # Rango típico para el LIS3DH
-        ax_raw.grid(True, alpha=0.2)
-        ax_raw.tick_params(labelsize=8, colors=self.color_text_light)
-        ax_raw.legend(loc="upper right", fontsize=8)
-
-        # --- Gráfico de Espectro FFT ---
-        ax.clear()
-        if self.freqs:
-            ax.plot(self.freqs, self.mags, color=self.color_accent, linewidth=2)
-            ax.fill_between(self.freqs, self.mags, alpha=0.2, color=self.color_accent)
-
-            # Dibujar línea de magnitud máxima para referencia
-            if self.mag_max_espectro > 0:
-                ax.axhline(
-                    y=self.mag_max_espectro,
-                    color="#95A5A6",
-                    linestyle=":",
-                    alpha=0.3,
-                    linewidth=1,
-                )
-
-            # Dibujar picos con información mejorada
-            if self.picos_con_snr:
-                # Dibujar picos con SNR (información del algoritmo mejorado)
-                for f, m, snr in self.picos_con_snr:
-                    ax.axvline(
-                        x=f, color="#2ECC71", linestyle="--", alpha=0.6, linewidth=1.5
-                    )
-                    ax.annotate(
-                        f"{f:.2f}Hz\nSNR:{snr:.1f}",
-                        (f, m),
-                        color="white",
-                        fontsize=7,
-                        bbox=dict(
-                            facecolor="#2ECC71", alpha=0.7, edgecolor="none", pad=2
-                        ),
-                        xytext=(0, 10),
-                        textcoords="offset points",
-                        ha="center",
-                    )
-            elif self.firmware_peaks:
-                # Fallback: dibujar picos sin SNR (información del firmware)
-                for f, m in self.firmware_peaks:
-                    ax.axvline(
-                        x=f, color="#E74C3C", linestyle="--", alpha=0.5, linewidth=1
-                    )
-                    ax.annotate(
-                        f"{f:.2f}Hz",
-                        (f, m),
-                        color="white",
-                        fontsize=8,
-                        bbox=dict(facecolor="#E74C3C", alpha=0.6, edgecolor="none"),
-                    )
-
-        # Títulos de estado según el firmware
-        if self.is_warming_up:
-            title = "ESPECTRO - ESTABILIZANDO FILTRO HP..."
-            title_color = "#3498DB"
-        elif not self.calibrado:
-            title = f"ESPECTRO - CALIBRANDO ({self.mediciones_calib}/5)"
-            title_color = "#F39C12"
-        else:
-            title = "ESPECTRO DE FRECUENCIA (FFT)"
-            title_color = self.color_text_light
-
-        ax.set_title(title, fontsize=11, fontweight="bold", color=title_color)
-
-        # Debug: actualizar label de estado de espectro
-        spectra_count = len(self.session_spectra)
-        freq_count = len(self.freqs)
-        di_display = f"{self.damage_index*100:.2f}%" if self.damage_index > 0 else "—"
-        self.lbl_spectrum_debug.setText(
-            f"Espectros: {spectra_count} | Puntos actuales: {freq_count} | DI: {di_display} | Estado: {'Calibrado' if self.calibrado else 'Calibrando'}"
-        )
-        ax.set_xlabel("Frecuencia (Hz)", color=self.color_text_light, fontsize=9)
-        ax.set_ylabel("Magnitud (g)", color=self.color_text_light, fontsize=9)
-        ax.set_xlim([0, 20])
-        ax.grid(True, alpha=0.2)
-        ax.tick_params(labelsize=8, colors=self.color_text_light)
-
-        self.canvas.draw_idle()
-
-    # =========================================================
-    # CSV
-    # =========================================================
-    def save_current_spectrum(self):
-        if not self.freqs:
-            QMessageBox.warning(
-                self, "Sin datos", "No hay espectro actual para guardar"
-            )
-            return
-
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Guardar espectro",
-            f"spectrum_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-            "CSV Files (*.csv)",
-        )
-
-        if not filename:
-            return
-
         try:
-            with open(filename, "w", newline="") as file:
-                writer = csv.writer(file)
-
-                writer.writerow(
-                    [
-                        "timestamp",
-                        "frequency_hz",
-                        "magnitude_g",
-                        "damage_index",
-                        "estado",
-                    ]
-                )
-
-                timestamp = datetime.now().isoformat()
-
-                for f, m in zip(self.freqs, self.mags):
-                    writer.writerow(
-                        [
-                            timestamp,
-                            f,
-                            m,
-                            self.damage_index,
-                            self.estado_di,
-                        ]
-                    )
-
-            QMessageBox.information(self, "Guardado", "Espectro guardado correctamente")
-
-        except Exception as e:
-            QMessageBox.critical(self, "Error", str(e))
-
-    def save_session_spectra(self):
-        if not self.session_spectra:
-            QMessageBox.warning(self, "Sin datos", "No hay espectros en la sesión")
+            ruta = copia.cerrar(confirmada=confirmada, filas_sd=filas_sd)
+        except OSError as error:
+            self.error_copia(error)
             return
+        self.estado_copia.setText(f"Copia PC · {ruta.name}")
+        self.estado_copia.setToolTip(str(ruta))
 
-        filename, _ = QFileDialog.getSaveFileName(
-            self,
-            "Guardar sesión",
-            f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
-            "CSV Files (*.csv)",
-        )
+    def reiniciar_reloj(self):
+        self.ultimo_tick = None
+        self.ultima_secuencia = None
+        self.tiempo_ms = 0
+        self.utc_ms = None
+        self.saltos = 0
+        self.ajuste_enviado = False
 
-        if not filename:
+    def sincronizar_rtc(self):
+        if self.ajuste_enviado or self.puerto is None:
             return
-
+        segundos, ms = divmod(time_ns() // 1_000_000, 1000)
+        if not EPOCH_2000 <= segundos < EPOCH_2100:
+            return
+        self.ajuste_enviado = True
         try:
-            with open(filename, "w", newline="") as file:
-                writer = csv.writer(file)
-
-                writer.writerow(
-                    [
-                        "spectrum_id",
-                        "timestamp",
-                        "frequency_hz",
-                        "magnitude_g",
-                        "damage_index",
-                        "estado",
-                    ]
-                )
-
-                for idx, spectrum in enumerate(self.session_spectra):
-
-                    timestamp = spectrum["timestamp"].isoformat()
-
-                    for f, m in zip(spectrum["freqs"], spectrum["mags"]):
-                        writer.writerow(
-                            [
-                                idx,
-                                timestamp,
-                                f,
-                                m,
-                                spectrum["damage_index"],
-                                spectrum["estado"],
-                            ]
-                        )
-
-            QMessageBox.information(self, "Guardado", "Sesión exportada correctamente")
-
-        except Exception as e:
-            QMessageBox.critical(self, "Error", str(e))
-
-    def clear_session(self):
-        # Limpiar historial de sesión
-        self.session_spectra.clear()
-
-        # Limpiar espectros actuales
-        self.freqs = []
-        self.mags = []
-        self.freqs_tmp = []
-        self.mags_tmp = []
-
-        # Limpiar datos crudos
-        self.raw_x.clear()
-        self.raw_y.clear()
-        self.raw_z.clear()
-
-        # Limpiar picos del firmware
-        self.firmware_peaks.clear()
-        self.picos_con_snr.clear()
-        self.firmware_peaks.clear()
-
-        # Resetear información del algoritmo mejorado
-        self.n_candidatos = 0
-        self.n_picos_aceptados = 0
-        self.mag_max_espectro = 0.0
-        self.tiempo_deteccion_ms = 0
-
-        # Resetear salud estructural
-        self.damage_index = 0.0
-        self.estado_di = 0
-        self.calibrado = False
-        self.mediciones_calib = 0
-
-        # Resetear labels de DI
-        self.lbl_di.setText("DI: —")
-        self.lbl_estado.setText("SIN CALIBRAR")
-        self.lbl_estado.setStyleSheet("color: #95A5A6;")
-        self.lbl_calib.setText("Pendiente")
-        self.lbl_picos.setText("Picos: —")
-        self.lbl_picos_snr.setText("Picos (SNR): —")
-        self.lbl_candidatos.setText("Candidatos: —")
-        self.lbl_picos_aceptados.setText("Aceptados: —")
-        self.lbl_mag_max.setText("Mag Max: —")
-        self.lbl_tiempo_deteccion.setText("T Detección: —")
-
-        QMessageBox.information(self, "Sesión", "Historial y datos limpiados")
-
-    # =========================================================
-    # CIERRE
-    # =========================================================
-    def closeEvent(self, event):
-        self.reconnect_timer.stop()
-        try:
-            if self.ser and self.ser.is_open:
-                self.ser.close()
-        except:
+            self.puerto.write(f"CMD:RTC,{segundos},{ms:03d}\n".encode("ascii"))
+        except (serial.SerialException, OSError):
             pass
 
-        event.accept()
+    def agregar_lectura(self, lectura, recibido):
+        if lectura.tick_ms is None:
+            if not self.grafica.reloj_dispositivo:
+                self.muestras.append((recibido, *lectura.ejes))
+                self.numero += 1
+            return
+
+        if self.ultimo_tick is None:
+            self.muestras.clear()
+            self.grafica.reloj_dispositivo = True
+        else:
+            intervalo = (lectura.tick_ms - self.ultimo_tick) % MODULO_U32
+            avance = (lectura.numero - self.ultima_secuencia) % MODULO_U32
+            if intervalo >= MODULO_U32 // 2 or avance >= MODULO_U32 // 2:
+                # Un reinicio de la placa empieza una nueva escala de tiempo.
+                self.muestras.clear()
+                self.tiempo_ms = self.saltos = 0
+            elif intervalo == 0 or avance == 0:
+                self.invalidas += 1
+                return
+            else:
+                self.tiempo_ms += intervalo
+                self.saltos += avance - 1
+
+        self.ultimo_tick = lectura.tick_ms
+        self.ultima_secuencia = lectura.numero
+        self.utc_ms = lectura.utc_ms
+        self.muestras.append((self.tiempo_ms / 1000, *lectura.ejes,
+                              lectura.numero, lectura.tick_ms, lectura.utc_ms))
+        self.numero += 1
+
+    def refrescar(self):
+        if self.copia is not None:
+            try:
+                self.copia.sincronizar()
+            except OSError as error:
+                self.error_copia(error)
+        tiempo = self.tiempo_ms / 1000 if self.grafica.reloj_dispositivo else perf_counter() - self.inicio
+        self.grafica.ultimo_t = tiempo
+        while self.muestras and self.muestras[0][0] < tiempo - VENTANA_S:
+            self.muestras.popleft()
+        if self.numero:
+            resumen = f"{self.numero:,} lecturas recibidas".replace(",", " ")
+            if self.saltos:
+                resumen += f" · {self.saltos} intervalos sin dato"
+            if self.invalidas:
+                resumen += f" · {self.invalidas} líneas RAW inválidas"
+            if self.utc_ms is not None:
+                una_vez, ms = divmod(self.utc_ms, 1000)
+                utc = datetime.fromtimestamp(una_vez, timezone.utc)
+                resumen += f" · {utc:%Y-%m-%d %H:%M:%S}.{ms:03d} UTC"
+            elif self.grafica.reloj_dispositivo:
+                resumen += " · RTC sin hora sincronizada"
+        else:
+            resumen = ("Pulsa Iniciar sesión para adquirir datos." if self.sd_disponible and not self.sesion
+                       else "Esperando el primer dato del STM32…")
+        self.resumen.setText(resumen)
+        self.grafica.update()
+
+    def cerrar_puerto(self, mensaje=None):
+        self.receptor.stop()
+        self.refresco.stop()
+        self.espera_sd.stop()
+        self.cerrar_copia()
+        self.sd_disponible = False
+        self.sesion = self.orden_pendiente = None
+        self.estado_sd.setText("Conecta el STM32")
+        puerto, self.puerto = self.puerto, None
+        self.actualizar_control_sesion()
+        if puerto is not None:
+            try:
+                puerto.close()
+            except (serial.SerialException, OSError):
+                pass
+        self.pendiente = b""
+        self.estado.setText("●  Desconectado")
+        self.estado.setStyleSheet("")
+        self.conexion.setText("Conectar")
+        self.puertos.setEnabled(True)
+        self.buscar.setEnabled(True)
+        self.resumen.setText(mensaje or f"Conexión cerrada · {self.numero} lecturas recibidas")
+
+    def closeEvent(self, evento):
+        self.cerrar_puerto()
+        super().closeEvent(evento)
 
 
-# =============================================================
-# MAIN
-# =============================================================
-if __name__ == "__main__":
+def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("Atlas X | Banco de pruebas")
+    app.setFont(QFont("Segoe UI", 10))
+    app.setStyleSheet(ESTILO)
+    ventana = BancoPruebas()
+    ventana.show()
+    return app.exec()
 
-    window = SismografoApp()
-    window.show()
 
-    sys.exit(app.exec())
+if __name__ == "__main__":
+    sys.exit(main())
