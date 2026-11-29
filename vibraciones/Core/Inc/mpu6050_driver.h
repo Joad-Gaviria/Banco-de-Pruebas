@@ -39,7 +39,7 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c);
  * @param hi2c Manejador I2C (I2C2)
  * @param data Estructura para almacenar los datos
  */
-void MPU6050_ReadAccel(I2C_HandleTypeDef *hi2c, MPU6050_Data *data);
+HAL_StatusTypeDef MPU6050_ReadAccel(I2C_HandleTypeDef *hi2c, MPU6050_Data *data);
 
 
 #endif /* INC_MPU6050_DRIVER_H_ */

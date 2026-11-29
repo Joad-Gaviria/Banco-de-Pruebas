@@ -315,12 +315,26 @@ uint8_t CDC_Transmit_HS(uint8_t* Buf, uint16_t Len)
 {
   uint8_t result = USBD_OK;
   /* USER CODE BEGIN 12 */
-  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef*)hUsbDeviceHS.pClassData;
-  if (hcdc->TxState != 0){
-    return USBD_BUSY;
+  // Evitar que una desconexión por interrupción invalide el estado del CDC.
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceHS.pClassData;
+  if (hUsbDeviceHS.dev_state != USBD_STATE_CONFIGURED || hcdc == NULL || Len > sizeof(UserTxBufferHS))
+  {
+    result = USBD_FAIL;
   }
-  USBD_CDC_SetTxBuffer(&hUsbDeviceHS, Buf, Len);
-  result = USBD_CDC_TransmitPacket(&hUsbDeviceHS);
+  else if (hcdc->TxState != 0U)
+  {
+    result = USBD_BUSY;
+  }
+  else
+  {
+    // El endpoint sigue usando estos bytes después de que la función retorna.
+    memcpy(UserTxBufferHS, Buf, Len);
+    USBD_CDC_SetTxBuffer(&hUsbDeviceHS, UserTxBufferHS, Len);
+    result = USBD_CDC_TransmitPacket(&hUsbDeviceHS);
+  }
+  __set_PRIMASK(primask);
   /* USER CODE END 12 */
   return result;
 }

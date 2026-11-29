@@ -506,6 +506,12 @@ class SismografoApp(QWidget):
                 self.process_line(line)
 
     def process_line(self, line):
+        if line.startswith("[BOOT] fw=BANCO_PRUEBAS "):
+            sensor = next((campo[7:] for campo in line.split() if campo.startswith("sensor=")), "NINGUNO")
+            self.lbl_status.setText(f"Banco de pruebas · {sensor}")
+            self.is_warming_up = False
+            return
+
         self.lbl_debug.setText(line[:80])
 
         # 1. Monitoreo RAW (Osciloscopio)

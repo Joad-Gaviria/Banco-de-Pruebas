@@ -25,6 +25,6 @@ typedef struct {
 } LIS3DSH_Data;
 
 uint8_t LIS3DSH_Init(I2C_HandleTypeDef *hi2c);
-void    LIS3DSH_ReadAccel(I2C_HandleTypeDef *hi2c, LIS3DSH_Data *data);
+HAL_StatusTypeDef LIS3DSH_ReadAccel(I2C_HandleTypeDef *hi2c, LIS3DSH_Data *data);
 
 #endif /* INC_LIS3DH_DRIVER_H_ */

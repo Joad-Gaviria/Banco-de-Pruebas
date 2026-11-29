@@ -1,5 +1,7 @@
 # Referencia de Parsing - Interfaz PyQt6
 
+Banco_Pruebas envía RAW,x,y,z sin filtrar, en g. El encabezado [BOOT] fw=BANCO_PRUEBAS sensor=… fs=100 identifica el sensor y se puede solicitar con CMD:ESTADO. El cliente reconoce este encabezado y conserva su lector RAW. Los mensajes de espectro, calibración e índice de las secciones siguientes documentan únicamente el firmware anterior. Véase [Adquisición USB](docs/adquisicion-usb.md).
+
 ## Formatos de UART Esperados por la Interfaz
 
 ### 1. Datos en Tiempo Real (Osciloscopio)

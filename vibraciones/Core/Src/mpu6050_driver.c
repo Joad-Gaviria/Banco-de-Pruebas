@@ -27,10 +27,11 @@ static uint8_t MPU6050_ReadReg(I2C_HandleTypeDef *hi2c, uint8_t reg)
  * @param reg Dirección del registro
  * @param val Valor a escribir
  */
-static void MPU6050_WriteReg(I2C_HandleTypeDef *hi2c, uint8_t reg, uint8_t val)
+static HAL_StatusTypeDef MPU6050_WriteReg(I2C_HandleTypeDef *hi2c, uint8_t reg, uint8_t val)
 {
-    HAL_I2C_Mem_Write(hi2c, MPU6050_I2C_ADDR, reg, 1, &val, 1, 10);
-    HAL_Delay(1);  // Pequeño delay para permitir la escritura
+    HAL_StatusTypeDef estado = HAL_I2C_Mem_Write(hi2c, MPU6050_I2C_ADDR, reg, 1, &val, 1, 10);
+    HAL_Delay(1);  // Permitir que el sensor aplique el registro.
+    return estado;
 }
 
 /**
@@ -49,16 +50,25 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c)
 
     // Wake up: salir del modo sleep
     // PWR_MGMT_1: SLEEP=0, CYCLE=0, TEMP_DIS=0, CLKSEL=1 (oscilatador interno)
-    MPU6050_WriteReg(hi2c, MPU6050_PWR_MGMT_1, 0x01);
+    if (MPU6050_WriteReg(hi2c, MPU6050_PWR_MGMT_1, 0x01) != HAL_OK)
+    {
+        return 0;
+    }
     HAL_Delay(100);  // Esperar a que el sensor se estabilice
 
     // Configurar escala de acelerómetro: ±2g (sensibilidad: 16384 LSB/g)
     // ACCEL_CONFIG: AFS_SEL = 0 (±2g)
-    MPU6050_WriteReg(hi2c, MPU6050_ACCEL_CONFIG, 0x00);
+    if (MPU6050_WriteReg(hi2c, MPU6050_ACCEL_CONFIG, 0x00) != HAL_OK)
+    {
+        return 0;
+    }
 
     // Configurar filtro paso-bajo digital (DLPF)
     // CONFIG: DLPF_CFG = 1 (184 Hz bandwidth) -> reloj interno de muestreo 1 kHz
-    MPU6050_WriteReg(hi2c, MPU6050_CONFIG, 0x01);
+    if (MPU6050_WriteReg(hi2c, MPU6050_CONFIG, 0x01) != HAL_OK)
+    {
+        return 0;
+    }
 
     // Configurar divisor de muestreo. OJO con el reloj base:
     //   fs = reloj_interno / (1 + SMPLRT_DIV)
@@ -67,7 +77,10 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c)
     // daba 1000/(1+99) = 10 Hz, no 100 Hz.
     // SMPLRT_DIV = 4 -> 200 Hz, el doble de la fs del lazo (100 Hz), para que
     // cada sondeo reciba una muestra nueva (mismo criterio que el LIS3DSH).
-    MPU6050_WriteReg(hi2c, MPU6050_SMPLRT_DIV, 4);
+    if (MPU6050_WriteReg(hi2c, MPU6050_SMPLRT_DIV, 4) != HAL_OK)
+    {
+        return 0;
+    }
 
     return 1;  // Inicialización exitosa
 }
@@ -77,14 +90,18 @@ uint8_t MPU6050_Init(I2C_HandleTypeDef *hi2c)
  * @param hi2c Manejador I2C (I2C2)
  * @param data Estructura para almacenar los datos
  */
-void MPU6050_ReadAccel(I2C_HandleTypeDef *hi2c, MPU6050_Data *data)
+HAL_StatusTypeDef MPU6050_ReadAccel(I2C_HandleTypeDef *hi2c, MPU6050_Data *data)
 {
     uint8_t raw[6];
 
     // Leer 6 bytes comenzando en ACCEL_XOUT_H
     // El MPU6050 auto-incrementa la dirección en lecturas múltiples
-    HAL_I2C_Mem_Read(hi2c, MPU6050_I2C_ADDR,
-                     MPU6050_ACCEL_XOUT_H, 1, raw, 6, 10);
+    HAL_StatusTypeDef estado = HAL_I2C_Mem_Read(hi2c, MPU6050_I2C_ADDR,
+                     MPU6050_ACCEL_XOUT_H, 1, raw, sizeof(raw), 10);
+    if (estado != HAL_OK)
+    {
+        return estado;
+    }
 
     // Convertir bytes a valores de 16 bits (big-endian)
     data->x = (int16_t)((raw[0] << 8) | raw[1]);
@@ -96,5 +113,6 @@ void MPU6050_ReadAccel(I2C_HandleTypeDef *hi2c, MPU6050_Data *data)
     data->ax_g = data->x / 16384.0f;
     data->ay_g = data->y / 16384.0f;
     data->az_g = data->z / 16384.0f;
-}
 
+    return HAL_OK;
+}
