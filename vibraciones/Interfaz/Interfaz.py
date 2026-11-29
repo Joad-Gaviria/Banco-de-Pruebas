@@ -10,15 +10,29 @@ from typing import NamedTuple
 
 from sesion_local import CARPETA, CopiaSesion
 
+try:
+    from procesamiento import ProcesamientoPestana
+except Exception:  # numpy/scipy/matplotlib no instalados
+    ProcesamientoPestana = None
+
 import serial
 from serial.tools import list_ports
 from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
-    QMainWindow, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QPushButton,
+    QSizePolicy,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
-
 
 VENTANA_S = 10
 BAUDIOS = 115200
@@ -53,6 +67,16 @@ QPushButton#conexion {{ color: #172631; background: {ORO}; border-color: {ORO}; 
 QPushButton#conexion:hover:enabled {{ background: #f0cd91; }}
 QPushButton:disabled, QComboBox:disabled {{ color: #8d9da7; background: #172a3a; border-color: {LINEA}; }}
 QPushButton:focus, QComboBox:focus, QCheckBox:focus {{ border: 2px solid #a1d9f3; }}
+QTabWidget::pane {{ background: {FONDO}; border: none; }}
+QTabBar::tab {{ color: {SECUNDARIO}; background: transparent; padding: 8px 18px; border-bottom: 2px solid transparent; font-weight: 600; }}
+QTabBar::tab:selected {{ color: {ORO}; border-bottom: 2px solid {ORO}; }}
+QTabBar::tab:hover {{ color: {TEXTO}; }}
+QListWidget {{ color: {TEXTO}; background: {SUPERFICIE}; border: 1px solid {LINEA}; border-radius: 6px; }}
+QListWidget::item {{ padding: 5px 8px; }}
+QListWidget::item:selected {{ background: #355167; color: {TEXTO}; }}
+QTableWidget {{ color: {TEXTO}; background: {SUPERFICIE}; border: 1px solid {LINEA}; border-radius: 6px; gridline-color: {LINEA}; }}
+QHeaderView::section {{ color: {TEXTO}; background: #1b3143; border: 1px solid {LINEA}; padding: 4px 8px; }}
+QLineEdit {{ color: {TEXTO}; background: #1b3143; border: 1px solid #3e576a; border-radius: 5px; padding: 4px 8px; }}
 """
 
 
@@ -90,15 +114,22 @@ def interpretar_linea(linea):
             return Lectura(ejes)
 
         secuencia, tick, utc = campos[4:]
-        if any(not campo.isdigit() or len(campo) > 10 or int(campo) >= MODULO_U32
-               for campo in (secuencia, tick)):
+        if any(
+            not campo.isdigit() or len(campo) > 10 or int(campo) >= MODULO_U32
+            for campo in (secuencia, tick)
+        ):
             return None
         utc_ms = None
         if utc:
             segundos, separador, milis = utc.partition(b".")
-            if (not separador or not segundos.isdigit() or not milis.isdigit() or
-                    len(segundos) not in (9, 10) or len(milis) != 3 or
-                    not EPOCH_2000 <= int(segundos) < EPOCH_2100):
+            if (
+                not separador
+                or not segundos.isdigit()
+                or not milis.isdigit()
+                or len(segundos) not in (9, 10)
+                or len(milis) != 3
+                or not EPOCH_2000 <= int(segundos) < EPOCH_2100
+            ):
                 return None
             utc_ms = int(segundos) * 1000 + int(milis)
         return Lectura(ejes, int(secuencia), int(tick), utc_ms)
@@ -123,7 +154,9 @@ class Grafica(QWidget):
         self.escala_fija = False
         self.setMinimumHeight(315)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.setAccessibleName("Tres gráficas de aceleración en g, con una escala de tiempo compartida")
+        self.setAccessibleName(
+            "Tres gráficas de aceleración en g, con una escala de tiempo compartida"
+        )
 
     def paintEvent(self, evento):
         pintor = QPainter(self)
@@ -140,18 +173,38 @@ class Grafica(QWidget):
             area = QRectF(izquierda, 17 + eje * alto, derecha - izquierda, alto - 15)
             self.dibujar_eje(pintor, area, inicio, muestras, eje, nombre, color)
 
-        etiqueta_tiempo = ("Tiempo desde la primera lectura · reloj del STM32 (s)"
-                           if self.reloj_dispositivo else "Tiempo desde la conexión · recepción en el PC (s)")
-        self.rotulo(pintor, QRectF(izquierda, self.height() - 27, derecha - izquierda, 21),
-                    etiqueta_tiempo, SECUNDARIO,
-                    alinear=Qt.AlignmentFlag.AlignCenter)
+        etiqueta_tiempo = (
+            "Tiempo desde la primera lectura · reloj del STM32 (s)"
+            if self.reloj_dispositivo
+            else "Tiempo desde la conexión · recepción en el PC (s)"
+        )
+        self.rotulo(
+            pintor,
+            QRectF(izquierda, self.height() - 27, derecha - izquierda, 21),
+            etiqueta_tiempo,
+            SECUNDARIO,
+            alinear=Qt.AlignmentFlag.AlignCenter,
+        )
         if not muestras:
-            self.rotulo(pintor, QRectF(izquierda, 20, derecha - izquierda, self.height() - 64),
-                        "A la espera de lecturas del STM32", TEXTO, 12,
-                        alinear=Qt.AlignmentFlag.AlignCenter)
+            self.rotulo(
+                pintor,
+                QRectF(izquierda, 20, derecha - izquierda, self.height() - 64),
+                "A la espera de lecturas del STM32",
+                TEXTO,
+                12,
+                alinear=Qt.AlignmentFlag.AlignCenter,
+            )
 
     @staticmethod
-    def rotulo(pintor, area, texto, color, puntos=9, alinear=Qt.AlignmentFlag.AlignLeft, fuerte=False):
+    def rotulo(
+        pintor,
+        area,
+        texto,
+        color,
+        puntos=9,
+        alinear=Qt.AlignmentFlag.AlignLeft,
+        fuerte=False,
+    ):
         fuente = QFont("Segoe UI", puntos)
         fuente.setBold(fuerte)
         pintor.setFont(fuente)
@@ -175,8 +228,13 @@ class Grafica(QWidget):
             pintor.setPen(QPen(QColor(LINEA), 1))
             pintor.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
             texto = f"{nivel:.2f}" if abs(nivel) >= 0.005 else "0.00"
-            self.rotulo(pintor, QRectF(7, y - 9, area.left() - 16, 18), texto, SECUNDARIO,
-                        alinear=Qt.AlignmentFlag.AlignRight)
+            self.rotulo(
+                pintor,
+                QRectF(7, y - 9, area.left() - 16, 18),
+                texto,
+                SECUNDARIO,
+                alinear=Qt.AlignmentFlag.AlignRight,
+            )
 
         primer_tick = ceil(inicio / 2) * 2
         for tiempo in range(primer_tick, floor(inicio + VENTANA_S) + 1, 2):
@@ -184,14 +242,31 @@ class Grafica(QWidget):
             pintor.setPen(QPen(QColor(LINEA), 1))
             pintor.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
             if eje == 2:
-                self.rotulo(pintor, QRectF(x - 15, area.bottom() + 3, 30, 18),
-                            str(tiempo), SECUNDARIO, alinear=Qt.AlignmentFlag.AlignCenter)
+                self.rotulo(
+                    pintor,
+                    QRectF(x - 15, area.bottom() + 3, 30, 18),
+                    str(tiempo),
+                    SECUNDARIO,
+                    alinear=Qt.AlignmentFlag.AlignCenter,
+                )
 
-        self.rotulo(pintor, QRectF(area.right() + 18, area.center().y() - 24, 112, 18),
-                    f"Eje {nombre}", color, 10, fuerte=True)
+        self.rotulo(
+            pintor,
+            QRectF(area.right() + 18, area.center().y() - 24, 112, 18),
+            f"Eje {nombre}",
+            color,
+            10,
+            fuerte=True,
+        )
         nivel_actual = f"{valores[-1]:+.3f} g" if valores else "— g"
-        self.rotulo(pintor, QRectF(area.right() + 18, area.center().y() - 3, 112, 23),
-                    nivel_actual, TEXTO, 14, fuerte=True)
+        self.rotulo(
+            pintor,
+            QRectF(area.right() + 18, area.center().y() - 3, 112, 23),
+            nivel_actual,
+            TEXTO,
+            14,
+            fuerte=True,
+        )
 
         pintor.save()
         pintor.setClipRect(area.adjusted(0, -1, 0, 1))
@@ -230,17 +305,33 @@ class BancoPruebas(QMainWindow):
 
         principal = QWidget(objectName="principal")
         self.setCentralWidget(principal)
-        diseno = QVBoxLayout(principal)
+        raiz = QVBoxLayout(principal)
+        raiz.setContentsMargins(0, 0, 0, 0)
+        raiz.setSpacing(0)
+
+        pestanas = QTabWidget()
+        raiz.addWidget(pestanas)
+
+        visualizacion = QWidget(objectName="principal")
+        diseno = QVBoxLayout(visualizacion)
         diseno.setContentsMargins(24, 19, 24, 17)
         diseno.setSpacing(13)
+        pestanas.addTab(visualizacion, "Visualización y grabación")
+        pestanas.addTab(self._pestana_procesamiento(), "Procesamiento")
 
         cabecera = QHBoxLayout()
         cabecera.setSpacing(20)
         marca = QLabel()
         marca.setAccessibleName("Atlas X")
         imagen = QPixmap(str(LOGOS / "atlas-x-horizontal.png"))
-        marca.setPixmap(imagen.scaled(162, 38, Qt.AspectRatioMode.KeepAspectRatio,
-                                     Qt.TransformationMode.SmoothTransformation))
+        marca.setPixmap(
+            imagen.scaled(
+                162,
+                38,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
         cabecera.addWidget(marca)
         cabecera.addWidget(etiqueta("Banco de pruebas", 23, fuerte=True))
         cabecera.addStretch()
@@ -314,6 +405,20 @@ class BancoPruebas(QMainWindow):
         self.refresco.timeout.connect(self.refrescar)
         self.actualizar_puertos()
 
+    def _pestana_procesamiento(self):
+        if ProcesamientoPestana is not None:
+            return ProcesamientoPestana()
+        aviso = QLabel(
+            "La pestaña de procesamiento necesita numpy, scipy y matplotlib.\n"
+            "Instálalos con: pip install numpy scipy matplotlib"
+        )
+        aviso.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        aviso.setWordWrap(True)
+        contenedor = QWidget()
+        layout = QVBoxLayout(contenedor)
+        layout.addWidget(aviso)
+        return contenedor
+
     def actualizar_puertos(self):
         seleccionado = self.puertos.currentData()
         self.puertos.clear()
@@ -322,7 +427,9 @@ class BancoPruebas(QMainWindow):
             etiqueta_puerto = puerto.device
             if descripcion and descripcion != "n/a" and descripcion != puerto.device:
                 self.puertos.addItem(etiqueta_puerto, puerto.device)
-                self.puertos.setItemData(self.puertos.count() - 1, descripcion, Qt.ItemDataRole.ToolTipRole)
+                self.puertos.setItemData(
+                    self.puertos.count() - 1, descripcion, Qt.ItemDataRole.ToolTipRole
+                )
             else:
                 self.puertos.addItem(etiqueta_puerto, puerto.device)
         if self.puertos.count() == 0:
@@ -350,7 +457,9 @@ class BancoPruebas(QMainWindow):
         try:
             self.puerto = serial.Serial(nombre, BAUDIOS, timeout=0, write_timeout=0.2)
         except (serial.SerialException, OSError) as error:
-            self.resumen.setText(f"No se pudo abrir {nombre}. Cierra cualquier terminal que lo esté usando y vuelve a conectar. ({error})")
+            self.resumen.setText(
+                f"No se pudo abrir {nombre}. Cierra cualquier terminal que lo esté usando y vuelve a conectar. ({error})"
+            )
             return
 
         self.pendiente = b""
@@ -380,9 +489,14 @@ class BancoPruebas(QMainWindow):
         try:
             disponibles = self.puerto.in_waiting
             if disponibles:
-                self.procesar_bytes(self.puerto.read(min(disponibles, 65536)), perf_counter() - self.inicio)
+                self.procesar_bytes(
+                    self.puerto.read(min(disponibles, 65536)),
+                    perf_counter() - self.inicio,
+                )
         except (serial.SerialException, OSError) as error:
-            self.cerrar_puerto(f"Se perdió la conexión USB. Vuelve a conectar el STM32. ({error})")
+            self.cerrar_puerto(
+                f"Se perdió la conexión USB. Vuelve a conectar el STM32. ({error})"
+            )
 
     def procesar_bytes(self, datos, momento):
         *lineas, self.pendiente = (self.pendiente + datos).split(b"\n")
@@ -401,18 +515,26 @@ class BancoPruebas(QMainWindow):
                         self.error_copia(error)
             elif isinstance(evento, dict):
                 sensor = {
-                    "LIS3DSH": "LIS3DSH", "MPU6050": "MPU6050",
+                    "LIS3DSH": "LIS3DSH",
+                    "MPU6050": "MPU6050",
                     "NINGUNO": "No detectado",
                 }.get(evento.get("sensor"), "—")
                 tasa = evento.get("fs", "")
-                nominal = f" · {tasa} Hz nominales" if tasa.isascii() and tasa.isdecimal() else ""
+                nominal = (
+                    f" · {tasa} Hz nominales"
+                    if tasa.isascii() and tasa.isdecimal()
+                    else ""
+                )
                 self.sensor.setText(f"Sensor: {sensor}{nominal}")
                 disponible = evento.get("sd") == "2"
                 if disponible != self.sd_disponible or not disponible:
                     self.sd_disponible = disponible
                     self.actualizar_control_sesion()
-                    self.estado_sd.setText("Esperando estado de la sesión…" if disponible
-                                           else "Firmware anterior · Solo visualización")
+                    self.estado_sd.setText(
+                        "Esperando estado de la sesión…"
+                        if disponible
+                        else "Firmware anterior · Solo visualización"
+                    )
                 if evento.get("ts") == "1" and evento.get("rtc") == "sin_hora":
                     self.sincronizar_rtc()
             elif linea.startswith(b"RAW,"):
@@ -423,8 +545,11 @@ class BancoPruebas(QMainWindow):
 
     def actualizar_control_sesion(self):
         self.grabar.setText("Finalizar sesión" if self.sesion else "Iniciar sesión")
-        self.grabar.setEnabled(self.sd_disponible and self.puerto is not None
-                               and self.orden_pendiente is None)
+        self.grabar.setEnabled(
+            self.sd_disponible
+            and self.puerto is not None
+            and self.orden_pendiente is None
+        )
 
     def alternar_sesion(self):
         if not self.sd_disponible or self.puerto is None or self.orden_pendiente:
@@ -436,7 +561,9 @@ class BancoPruebas(QMainWindow):
             self.estado_sd.setText("Falló el envío del comando")
             return
         self.orden_pendiente = orden
-        self.estado_sd.setText("Abriendo la microSD…" if orden == "INICIAR" else "Cerrando la sesión…")
+        self.estado_sd.setText(
+            "Abriendo la microSD…" if orden == "INICIAR" else "Cerrando la sesión…"
+        )
         self.actualizar_control_sesion()
         self.espera_sd.start(20000)
 
@@ -471,23 +598,39 @@ class BancoPruebas(QMainWindow):
         elif estado == "activa_sin_sd" and len(campos) == 4:
             self.aceptar_sesion(campos[2])
             self.estado_sd.setText("microSD interrumpida · USB sigue activo")
-        elif estado == "fin" and len(campos) == 5 and campos[3].isdigit() and len(campos[3]) <= 10:
+        elif (
+            estado == "fin"
+            and len(campos) == 5
+            and campos[3].isdigit()
+            and len(campos[3]) <= 10
+        ):
             nombre, filas, resultado = campos[2], int(campos[3]), campos[4]
             if resultado not in ("ok", "incompleta"):
                 return
             if self.sesion == nombre:
-                self.cerrar_copia(confirmada=True, filas_sd=filas if resultado == "ok" else None)
+                self.cerrar_copia(
+                    confirmada=True, filas_sd=filas if resultado == "ok" else None
+                )
                 self.sesion = None
             self.espera_sd.stop()
             self.orden_pendiente = None
-            self.estado_sd.setText(f"{nombre} guardado · {filas} lecturas" if resultado == "ok"
-                                   else "microSD · Sesión incompleta")
+            self.estado_sd.setText(
+                f"{nombre} guardado · {filas} lecturas"
+                if resultado == "ok"
+                else "microSD · Sesión incompleta"
+            )
         elif estado == "error" and len(campos) == 3:
-            mensajes = {"formato": "Usa una tarjeta FAT32", "montaje": "No se pudo leer la tarjeta",
-                        "sin_sensor": "No se detectó acelerómetro", "escritura": "No se pudo escribir el archivo"}
+            mensajes = {
+                "formato": "Usa una tarjeta FAT32",
+                "montaje": "No se pudo leer la tarjeta",
+                "sin_sensor": "No se detectó acelerómetro",
+                "escritura": "No se pudo escribir el archivo",
+            }
             self.espera_sd.stop()
             self.orden_pendiente = None
-            self.estado_sd.setText("microSD · " + mensajes.get(campos[2], "No se pudo abrir la sesión"))
+            self.estado_sd.setText(
+                "microSD · " + mensajes.get(campos[2], "No se pudo abrir la sesión")
+            )
         elif estado == "lista":
             if self.sesion is not None:
                 self.cerrar_copia()
@@ -576,8 +719,15 @@ class BancoPruebas(QMainWindow):
         self.ultimo_tick = lectura.tick_ms
         self.ultima_secuencia = lectura.numero
         self.utc_ms = lectura.utc_ms
-        self.muestras.append((self.tiempo_ms / 1000, *lectura.ejes,
-                              lectura.numero, lectura.tick_ms, lectura.utc_ms))
+        self.muestras.append(
+            (
+                self.tiempo_ms / 1000,
+                *lectura.ejes,
+                lectura.numero,
+                lectura.tick_ms,
+                lectura.utc_ms,
+            )
+        )
         self.numero += 1
 
     def refrescar(self):
@@ -586,7 +736,11 @@ class BancoPruebas(QMainWindow):
                 self.copia.sincronizar()
             except OSError as error:
                 self.error_copia(error)
-        tiempo = self.tiempo_ms / 1000 if self.grafica.reloj_dispositivo else perf_counter() - self.inicio
+        tiempo = (
+            self.tiempo_ms / 1000
+            if self.grafica.reloj_dispositivo
+            else perf_counter() - self.inicio
+        )
         self.grafica.ultimo_t = tiempo
         while self.muestras and self.muestras[0][0] < tiempo - VENTANA_S:
             self.muestras.popleft()
@@ -603,8 +757,11 @@ class BancoPruebas(QMainWindow):
             elif self.grafica.reloj_dispositivo:
                 resumen += " · RTC sin hora sincronizada"
         else:
-            resumen = ("Pulsa Iniciar sesión para adquirir datos." if self.sd_disponible and not self.sesion
-                       else "Esperando el primer dato del STM32…")
+            resumen = (
+                "Pulsa Iniciar sesión para adquirir datos."
+                if self.sd_disponible and not self.sesion
+                else "Esperando el primer dato del STM32…"
+            )
         self.resumen.setText(resumen)
         self.grafica.update()
 
@@ -629,7 +786,9 @@ class BancoPruebas(QMainWindow):
         self.conexion.setText("Conectar")
         self.puertos.setEnabled(True)
         self.buscar.setEnabled(True)
-        self.resumen.setText(mensaje or f"Conexión cerrada · {self.numero} lecturas recibidas")
+        self.resumen.setText(
+            mensaje or f"Conexión cerrada · {self.numero} lecturas recibidas"
+        )
 
     def closeEvent(self, evento):
         self.cerrar_puerto()
